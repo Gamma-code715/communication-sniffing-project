@@ -1,0 +1,15 @@
+Put a yafu Windows binary in THIS folder.
+
+Download from:
+  https://github.com/bbuhrow/yafu/releases   (latest release, "Assets")
+
+The Windows file is named per-CPU, e.g.:
+  yafu-windows-avx2.exe       - works on nearly any CPU since 2015 (safe pick)
+  yafu-windows-avx512ifma.exe - fastest on Ice Lake / 11th-gen Intel and newer
+
+Just copy the .exe into this folder as-is (any name starting with "yafu" is
+found automatically - no renaming needed). That's all: the MITM's
+"Factor RSA-256 & decrypt" attack will use it.
+
+(Alternatives: set the YAFU_PATH environment variable to the exe's full path, or
+put the exe on your system PATH.)

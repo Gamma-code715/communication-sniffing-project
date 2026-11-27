@@ -1,0 +1,169 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 1180" font-family="Segoe UI, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6 Z" fill="#8A93A3"/>
+    </marker>
+    <marker id="arrowRed" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6 Z" fill="#EF4444"/>
+    </marker>
+    <marker id="arrowCyan" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6 Z" fill="#38BDF8"/>
+    </marker>
+    <pattern id="hatch" width="7" height="7" patternTransform="rotate(45)" patternUnits="userSpaceOnUse">
+      <rect width="7" height="7" fill="#2a1416"/>
+      <line x1="0" y1="0" x2="0" y2="7" stroke="#EF4444" stroke-width="2"/>
+    </pattern>
+  </defs>
+
+  <rect x="0" y="0" width="960" height="1180" fill="#0F1115"/>
+
+  <!-- =============== PANEL A: FRAME FORMAT =============== -->
+  <rect x="20" y="20" width="920" height="470" rx="10" fill="#171A21" stroke="#262B36"/>
+  <rect x="20" y="20" width="920" height="4" rx="2" fill="#38BDF8"/>
+  <text x="44" y="56" fill="#8A93A3" font-size="12" font-weight="700" letter-spacing="2">FRAME FORMAT</text>
+  <text x="44" y="82" fill="#E6E9EF" font-size="19" font-weight="700">How one voice message is packaged on the wire</text>
+
+  <!-- 1. UDP datagram -->
+  <text x="44" y="122" fill="#38BDF8" font-size="13" font-weight="700">1.  UDP datagram  —  broadcast to 255.255.255.255 : 7000   (one per ≤1400-byte chunk)</text>
+  <g font-family="Consolas, monospace" font-size="13">
+    <rect x="44"  y="138" width="90"  height="50" fill="#0B0D11" stroke="#38BDF8"/>
+    <text x="89"  y="160" fill="#E6E9EF" text-anchor="middle">CS4V</text>
+    <text x="89"  y="178" fill="#8A93A3" text-anchor="middle" font-size="11">magic 4B</text>
+
+    <rect x="134" y="138" width="150" height="50" fill="#0B0D11" stroke="#38BDF8"/>
+    <text x="209" y="160" fill="#E6E9EF" text-anchor="middle">msg_id</text>
+    <text x="209" y="178" fill="#8A93A3" text-anchor="middle" font-size="11">16B  (reassembly key)</text>
+
+    <rect x="284" y="138" width="120" height="50" fill="#0B0D11" stroke="#38BDF8"/>
+    <text x="344" y="160" fill="#E6E9EF" text-anchor="middle">n_chunks</text>
+    <text x="344" y="178" fill="#8A93A3" text-anchor="middle" font-size="11">4B</text>
+
+    <rect x="404" y="138" width="100" height="50" fill="#0B0D11" stroke="#38BDF8"/>
+    <text x="454" y="160" fill="#E6E9EF" text-anchor="middle">index</text>
+    <text x="454" y="178" fill="#8A93A3" text-anchor="middle" font-size="11">4B</text>
+
+    <rect x="504" y="138" width="392" height="50" fill="#0B0D11" stroke="#38BDF8"/>
+    <text x="700" y="160" fill="#E6E9EF" text-anchor="middle">chunk payload</text>
+    <text x="700" y="178" fill="#8A93A3" text-anchor="middle" font-size="11">slice of the logical frame below</text>
+  </g>
+  <text x="44" y="214" fill="#8A93A3" font-size="12">The receiver collects every chunk with the same msg_id and joins them by index to rebuild the logical frame:</text>
+
+  <!-- arrow down -->
+  <line x1="470" y1="222" x2="470" y2="248" stroke="#8A93A3" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- 2. Logical frame -->
+  <text x="44" y="272" fill="#38BDF8" font-size="13" font-weight="700">2.  Reassembled logical frame</text>
+  <g font-family="Consolas, monospace" font-size="12.5">
+    <rect x="44"  y="286" width="70"  height="54" fill="#0B0D11" stroke="#262B36"/>
+    <text x="79"  y="309" fill="#E6E9EF" text-anchor="middle">len</text>
+    <text x="79"  y="326" fill="#8A93A3" text-anchor="middle" font-size="11">4B</text>
+
+    <rect x="114" y="286" width="250" height="54" fill="#14202b" stroke="#38BDF8"/>
+    <text x="239" y="307" fill="#E6E9EF" text-anchor="middle">JSON header</text>
+    <text x="239" y="324" fill="#38BDF8" text-anchor="middle" font-size="11">PLAINTEXT — acts like an IP header</text>
+
+    <rect x="364" y="286" width="150" height="54" fill="#0B0D11" stroke="#10B981"/>
+    <text x="439" y="307" fill="#E6E9EF" text-anchor="middle">enc_keys</text>
+    <text x="439" y="324" fill="#8A93A3" text-anchor="middle" font-size="11">64B · RSA(DES+AES)</text>
+
+    <rect x="514" y="286" width="250" height="54" fill="#0B0D11" stroke="#10B981"/>
+    <text x="639" y="307" fill="#E6E9EF" text-anchor="middle">ciphertext</text>
+    <text x="639" y="324" fill="#8A93A3" text-anchor="middle" font-size="11">AES( DES( audio ) )</text>
+
+    <rect x="764" y="286" width="132" height="54" fill="#0B0D11" stroke="#10B981"/>
+    <text x="830" y="307" fill="#E6E9EF" text-anchor="middle">signature</text>
+    <text x="830" y="324" fill="#8A93A3" text-anchor="middle" font-size="11">32B · RSA-256</text>
+  </g>
+
+  <text x="44" y="372" fill="#8A93A3" font-size="12">Header fields: <tspan fill="#E6E9EF" font-family="Consolas, monospace">type, mode, from, to, msg_id, timestamp, digest, src_ip</tspan>  — the signature covers from/to/msg_id/timestamp + the two binary parts.</text>
+
+  <!-- mode comparison -->
+  <rect x="44" y="392" width="430" height="74" rx="6" fill="#0B0D11" stroke="#262B36"/>
+  <text x="60" y="414" fill="#10B981" font-size="12.5" font-weight="700">FULL mode</text>
+  <text x="60" y="434" fill="#E6E9EF" font-size="12">parts = [ enc_keys , ciphertext , signature ]</text>
+  <text x="60" y="452" fill="#8A93A3" font-size="11.5">3 layers + signature → forgery is detectable</text>
+
+  <rect x="486" y="392" width="410" height="74" rx="6" fill="#0B0D11" stroke="#262B36"/>
+  <text x="502" y="414" fill="#F59E0B" font-size="12.5" font-weight="700">AUTOKEY mode</text>
+  <text x="502" y="434" fill="#E6E9EF" font-size="12">parts = [ ciphertext ]</text>
+  <text x="502" y="452" fill="#8A93A3" font-size="11.5">no keys, no signature → forgery is undetectable</text>
+
+  <!-- =============== PANEL B: JAM vs CAPTURE =============== -->
+  <rect x="20" y="510" width="920" height="650" rx="10" fill="#171A21" stroke="#262B36"/>
+  <rect x="20" y="510" width="920" height="4" rx="2" fill="#F59E0B"/>
+  <text x="44" y="546" fill="#8A93A3" font-size="12" font-weight="700" letter-spacing="2">JAM  vs  CAPTURE</text>
+  <text x="44" y="572" fill="#E6E9EF" font-size="19" font-weight="700">The MITM can't delete a broadcast — so it poisons the receiver's copy and keeps a clean one</text>
+
+  <!-- Sender -->
+  <rect x="360" y="596" width="240" height="58" rx="8" fill="#0b1b24" stroke="#38BDF8"/>
+  <text x="480" y="620" fill="#38BDF8" text-anchor="middle" font-size="14" font-weight="700">SENDER</text>
+  <text x="480" y="640" fill="#8A93A3" text-anchor="middle" font-size="11.5" font-family="Consolas, monospace">broadcasts msg_id = M,  chunks 0..n</text>
+
+  <!-- channel band -->
+  <rect x="44" y="676" width="852" height="52" rx="8" fill="#0B0D11" stroke="#262B36"/>
+  <text x="60" y="698" fill="#8A93A3" font-size="11.5" font-weight="700">SHARED UDP CHANNEL</text>
+  <g font-family="Consolas, monospace" font-size="11">
+    <rect x="200" y="688" width="40" height="28" fill="#13232e" stroke="#38BDF8"/><text x="220" y="706" fill="#E6E9EF" text-anchor="middle">0</text>
+    <rect x="244" y="688" width="40" height="28" fill="#13232e" stroke="#38BDF8"/><text x="264" y="706" fill="#E6E9EF" text-anchor="middle">1</text>
+    <rect x="288" y="688" width="40" height="28" fill="#13232e" stroke="#38BDF8"/><text x="308" y="706" fill="#E6E9EF" text-anchor="middle">2</text>
+    <text x="352" y="706" fill="#38BDF8">real chunks (untagged)</text>
+    <rect x="560" y="688" width="40" height="28" fill="url(#hatch)" stroke="#EF4444"/>
+    <rect x="604" y="688" width="40" height="28" fill="url(#hatch)" stroke="#EF4444"/>
+    <text x="656" y="706" fill="#EF4444">JAM_TAG garbage, same msg_id M</text>
+  </g>
+  <line x1="480" y1="654" x2="480" y2="674" stroke="#38BDF8" stroke-width="1.5" marker-end="url(#arrowCyan)"/>
+
+  <!-- split to two columns -->
+  <line x1="300" y1="728" x2="240" y2="772" stroke="#8A93A3" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="660" y1="728" x2="720" y2="772" stroke="#8A93A3" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- RECEIVER column -->
+  <rect x="60" y="778" width="380" height="320" rx="8" fill="#10190f" stroke="#10B981"/>
+  <text x="80" y="806" fill="#10B981" font-size="14" font-weight="700">RECEIVER  (victim)</text>
+  <text x="80" y="830" fill="#8A93A3" font-size="12">Reassembles by msg_id, last chunk wins.</text>
+  <text x="80" y="850" fill="#8A93A3" font-size="12">It has no idea which chunks are fake.</text>
+
+  <g font-family="Consolas, monospace" font-size="11">
+    <rect x="80"  y="866" width="40" height="28" fill="#13232e" stroke="#38BDF8"/><text x="100" y="884" fill="#E6E9EF" text-anchor="middle">0</text>
+    <rect x="124" y="866" width="40" height="28" fill="url(#hatch)" stroke="#EF4444"/>
+    <rect x="168" y="866" width="40" height="28" fill="url(#hatch)" stroke="#EF4444"/>
+    <rect x="212" y="866" width="40" height="28" fill="#13232e" stroke="#38BDF8"/><text x="232" y="884" fill="#E6E9EF" text-anchor="middle">n</text>
+    <text x="270" y="884" fill="#8A93A3">real + garbage</text>
+  </g>
+
+  <line x1="250" y1="902" x2="250" y2="926" stroke="#EF4444" stroke-width="1.5" marker-end="url(#arrowRed)"/>
+  <rect x="80" y="932" width="340" height="60" rx="6" fill="#2a1416" stroke="#EF4444"/>
+  <text x="250" y="958" fill="#EF4444" text-anchor="middle" font-size="15" font-weight="700">STATIC  /  TAMPERED</text>
+  <text x="250" y="978" fill="#8A93A3" text-anchor="middle" font-size="11.5">frame won't parse — nothing usable</text>
+
+  <text x="80" y="1026" fill="#8A93A3" font-size="11.5">Full mode: corrupt ciphertext → signature fails.</text>
+  <text x="80" y="1046" fill="#8A93A3" font-size="11.5">Either way the receiver is denied the message.</text>
+
+  <!-- MITM column -->
+  <rect x="520" y="778" width="380" height="320" rx="8" fill="#1c1608" stroke="#F59E0B"/>
+  <text x="540" y="806" fill="#F59E0B" font-size="14" font-weight="700">MITM  (attacker)</text>
+  <text x="540" y="830" fill="#8A93A3" font-size="12">on_chunk sees every datagram first:</text>
+  <text x="540" y="850" fill="#E6E9EF" font-size="11.5">• keeps the untagged REAL chunks</text>
+  <text x="540" y="868" fill="#E6E9EF" font-size="11.5">• skips its own JAM_TAG echoes</text>
+  <text x="540" y="886" fill="#E6E9EF" font-size="11.5">• floods garbage back at the receiver</text>
+
+  <g font-family="Consolas, monospace" font-size="11">
+    <rect x="540" y="898" width="34" height="26" fill="#13232e" stroke="#38BDF8"/><text x="557" y="915" fill="#E6E9EF" text-anchor="middle">0</text>
+    <rect x="578" y="898" width="34" height="26" fill="#13232e" stroke="#38BDF8"/><text x="595" y="915" fill="#E6E9EF" text-anchor="middle">1</text>
+    <rect x="616" y="898" width="34" height="26" fill="#13232e" stroke="#38BDF8"/><text x="633" y="915" fill="#E6E9EF" text-anchor="middle">2</text>
+    <text x="662" y="915" fill="#38BDF8">clean, complete</text>
+  </g>
+
+  <line x1="700" y1="932" x2="700" y2="952" stroke="#F59E0B" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <rect x="540" y="958" width="340" height="60" rx="6" fill="#241c0a" stroke="#F59E0B"/>
+  <text x="710" y="984" fill="#F59E0B" text-anchor="middle" font-size="15" font-weight="700">FULL MESSAGE RECOVERED</text>
+  <text x="710" y="1004" fill="#8A93A3" text-anchor="middle" font-size="11.5">read / cryptanalyse / forge — before the receiver</text>
+
+  <!-- garbage flood arrow MITM -> receiver -->
+  <path d="M 540 888 C 470 900, 460 900, 440 894" fill="none" stroke="#EF4444" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#arrowRed)"/>
+  <text x="455" y="876" fill="#EF4444" font-size="10.5" font-family="Consolas, monospace">flood_garbage()</text>
+
+  <text x="44" y="1086" fill="#8A93A3" font-size="12">Key trick: garbage reuses the victim's msg_id so it overwrites real chunks in the receiver's buffer; the JAM_TAG prefix lets the MITM tell its own noise apart and keep the clean copy.</text>
+
+  <text x="44" y="1140" fill="#4B5563" font-size="11" font-family="Consolas, monospace">CS401 — Secure Voice Messaging (project v2)   ·   net.py · mitm_core.py · crypto_layers.py</text>
+</svg>
