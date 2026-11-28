@@ -186,8 +186,18 @@ class PeerNode:
         """Direct (trusted) public-key exchange with another peer."""
         self.log(f"Exchanging public keys directly with {ip}:{port} ...", "step")
         header = {"type": "key_exchange", "name": self.name, "port": self.port}
-        # Long timeout: the receiver's user has to look at the fingerprint and click Yes.
-        resp, parts = net.request(ip, port, header, [self.public_key.export_key()], timeout=90)
+        # Long read timeout (the receiver's user has to look at the fingerprint and click
+        # Yes), but a short CONNECT timeout so an unreachable receiver fails in seconds
+        # with a clear hint instead of a raw WinError 10060 after ~21 s.
+        try:
+            resp, parts = net.request(ip, port, header, [self.public_key.export_key()],
+                                      timeout=90, connect_timeout=8)
+        except OSError as exc:
+            raise RuntimeError(
+                f"Could not reach the receiver at {ip}:{port} ({type(exc).__name__}). Check that "
+                f"both laptops are on the SAME Wi-Fi (not a guest / client-isolated network), the "
+                f"receiver app is running, and ALLOW_FIREWALL.bat was run as administrator on the "
+                f"receiver.") from exc
         if resp.get("type") != "pubkey" or not parts:
             raise RuntimeError(resp.get("detail", f"unexpected reply {resp.get('type')}"))
         name = safe_name(resp["name"])
