@@ -73,13 +73,12 @@ def recv_frame(sock):
     return header, [_recv_exact(sock, s) for s in sizes]
 
 
-def request(host: str, port: int, header: dict, parts=(), timeout: float = 120.0,
-            connect_timeout: float | None = None):
+def request(host: str, port: int, header: dict, parts=(), timeout: float = 120.0):
     """Open a connection, send one frame, return the single reply frame.
-    `connect_timeout` bounds the TCP connect alone, so an unreachable peer fails fast;
-    `timeout` then bounds the reply, which may be slow (a human clicking Yes)."""
-    with socket.create_connection((host, int(port)), timeout=connect_timeout or timeout) as s:
-        s.settimeout(timeout)
+    One timeout covers the connect AND the reply: a short connect timeout broke key
+    exchange on a lossy phone hotspot, where the TCP handshake needs several seconds of
+    SYN retransmits to get through. The subnet scan passes its own small timeout."""
+    with socket.create_connection((host, int(port)), timeout=timeout) as s:
         send_frame(s, header, parts)
         return recv_frame(s)
 

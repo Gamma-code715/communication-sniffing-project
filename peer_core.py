@@ -186,12 +186,12 @@ class PeerNode:
         """Direct (trusted) public-key exchange with another peer."""
         self.log(f"Exchanging public keys directly with {ip}:{port} ...", "step")
         header = {"type": "key_exchange", "name": self.name, "port": self.port}
-        # Long read timeout (the receiver's user has to look at the fingerprint and click
-        # Yes), but a short CONNECT timeout so an unreachable receiver fails in seconds
-        # with a clear hint instead of a raw WinError 10060 after ~21 s.
+        # Generous timeout: the receiver's user has to look at the fingerprint and click
+        # Yes, AND on a lossy phone hotspot the TCP connect itself can need several seconds
+        # of SYN retransmits - a short connect timeout here made key exchange "time out" on
+        # exactly such a network. Keep the friendly hint if it truly cannot connect.
         try:
-            resp, parts = net.request(ip, port, header, [self.public_key.export_key()],
-                                      timeout=90, connect_timeout=8)
+            resp, parts = net.request(ip, port, header, [self.public_key.export_key()], timeout=90)
         except OSError as exc:
             raise RuntimeError(
                 f"Could not reach the receiver at {ip}:{port} ({type(exc).__name__}). Check that "
