@@ -21,7 +21,6 @@ What it can do:
 from __future__ import annotations
 
 import concurrent.futures as cf
-import socket
 import threading
 import time
 import uuid
@@ -83,20 +82,19 @@ class MitmChannel:
         self._captured: set[bytes] = set()   # jammed ids already shown as an intercept
         self._capture: dict[bytes, dict] = {}   # real chunks of a message being jammed
         self._own_mids: set[bytes] = set()   # ids the MITM broadcast itself (never jam those)
-        # Co-located receiver support (the real-network case, not the loopback
-        # tests). When the receiver runs on the SAME laptop, both apps open UDP
-        # 7000; Windows hands an incoming unicast to only ONE of the two sockets,
-        # and on a hotspot that drops broadcast the sender's unicast fallback is the
-        # only copy that arrives - so the receiver gets nothing. We bind this socket
-        # to the laptop's LAN IP, which beats the receiver's wildcard bind for that
-        # unicast deterministically, then _on_chunk repeats each real chunk to
-        # loopback so the receiver reassembles it too. On the loopback test channel
-        # we keep the old wildcard bind and skip the relay, so nothing duplicates.
-        self._coloc_relay = not self.broadcast_addr.startswith("127.")
-        self._relay: socket.socket | None = None     # loopback sender, made on first use
+        # Bind the sniffer to the wildcard address (""), NOT this laptop's specific LAN
+        # IP. On Windows a socket bound to a specific unicast IP does not receive limited
+        # broadcast (255.255.255.255), and broadcast is the ONLY copy a separate-device
+        # sniffer ever sees: the sender's unicast fallback is addressed to the receiver,
+        # never to the MITM. The earlier specific-IP bind (so a receiver sharing the
+        # MITM's laptop could still get the message via a loopback relay) made the MITM
+        # deaf on a 3-machine setup - it captured neither full nor autokey traffic.
+        # shortcut: this drops the co-located (receiver + MITM on one laptop) relay; the
+        # real demo is three separate machines. To share one laptop, put the receiver on
+        # a second machine, or add a loopback relay on its own dedicated UDP port.
         self.listener = net.BroadcastListener(
             port, self._on_frame, on_error=lambda exc: self.log(f"Channel error: {exc}", "warn"),
-            addr=net.primary_ip() if self._coloc_relay else "", on_chunk=self._on_chunk)
+            addr="", on_chunk=self._on_chunk)
 
     @property
     def port(self) -> int:
@@ -109,23 +107,6 @@ class MitmChannel:
 
     def stop(self) -> None:
         self.listener.stop()
-        if self._relay is not None:
-            try:
-                self._relay.close()
-            except OSError:
-                pass
-
-    def _relay_to_local_receiver(self, mid: bytes, n: int, index: int, payload: bytes) -> None:
-        """Repeat one captured real chunk to loopback for a receiver sharing this
-        laptop. We won the sender's unicast (specific-IP bind), so without this the
-        co-located receiver would get nothing. Loopback never leaves the host, and
-        our own specific-bound socket does not receive it, so there is no echo."""
-        if self._relay is None:
-            self._relay = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            self._relay.sendto(net.pack_chunk(mid, n, index, payload), ("127.0.0.1", self.port))
-        except OSError:
-            pass
 
     def set_block(self, enabled: bool) -> None:
         """Turn the channel 'jam' on or off. When on, each new message from
@@ -157,12 +138,7 @@ class MitmChannel:
         if mid in self._own_mids:
             return True                      # my own broadcast echo: ignore it entirely
         if not self.block_enabled:
-            # Not jamming: forward to a co-located receiver (loopback), then let the
-            # chunk reassemble here too so we also intercept it. When jamming, we fall
-            # through and do NOT forward, so Block delivery really denies the receiver.
-            if self._coloc_relay:
-                self._relay_to_local_receiver(mid, n, index, payload)
-            return False
+            return False                     # not jamming: let the chunk reassemble and intercept
         if payload[:len(net.JAM_TAG)] == net.JAM_TAG:
             return True                      # my own garbage echo: drop, never capture
         if mid in self._captured:

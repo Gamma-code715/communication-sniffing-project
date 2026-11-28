@@ -428,34 +428,29 @@ class TestBroadcastScenarios(unittest.TestCase):
             bob.stop()
 
     # --- receiver + MITM on ONE laptop: the MITM relays so the receiver still gets it ---
-    def test_17_colocated_mitm_relays_unicast_to_local_receiver(self):
-        # On a real hotspot (broadcast dropped) the sender's message reaches the
-        # shared laptop only as a unicast, which Windows gives to just one of the two
-        # sockets on UDP 7000 - the MITM. In that (non-loopback) mode the MITM must
-        # repeat each captured chunk to loopback so the co-located receiver, bound to
-        # the wildcard address, reassembles it too.
+    def test_17_mitm_binds_wildcard_so_it_sniffs_broadcast(self):
+        # Regression (3 separate machines): a separate-device MITM only ever sees the
+        # BROADCAST copy - the sender unicasts its loss-protection copy to the RECEIVER's
+        # IP, never to the attacker. The sniffer was bound to this laptop's specific LAN
+        # IP, which on Windows does not receive limited broadcast (255.255.255.255), so
+        # the MITM captured nothing (neither full nor autokey). It must bind wildcard.
+        import socket as _socket
         import uuid
         import net
         port = free_udp_port()
-        got = []
-        receiver = net.BroadcastListener(port=port, handler=lambda h, p, a: got.append((h, p)))
-        receiver.start()                                  # wildcard bind, like the real receiver
         mitm = mc.MitmChannel(port=port, data_root=self.tmp, log=quiet,
-                              broadcast_addr="255.255.255.255")   # real-network mode: relay on
+                              broadcast_addr="255.255.255.255")   # real-network mode
         try:
-            self.assertTrue(mitm._coloc_relay)
-            header = {"type": "voice", "mode": "full", "from": "Alice", "to": "Bob"}
-            blob = net.frame_bytes(header, [b"keys", b"cipher", b"sig"])
-            chunks = [blob[i:i + net.BC_CHUNK] for i in range(0, len(blob), net.BC_CHUNK)] or [b""]
-            mid = uuid.uuid4().bytes
-            for i, c in enumerate(chunks):                # feed as if captured off the channel
-                mitm._on_chunk(mid, len(chunks), i, c, ("10.0.0.9", port))
-            self.assertTrue(wait_until(lambda: got))
-            h, p = got[-1]
-            self.assertEqual(h["from"], "Alice")
-            self.assertEqual(p, [b"keys", b"cipher", b"sig"])
+            self.assertEqual(mitm.listener.addr, "")             # wildcard, so broadcast arrives
+            mitm.start()
+            header = {"type": "voice", "mode": "autokey", "from": "Alice", "to": "Bob"}
+            blob = net.frame_bytes(header, [b"cipher"])
+            snd = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+            snd.sendto(net.pack_chunk(uuid.uuid4().bytes, 1, 0, blob), ("127.0.0.1", mitm.port))
+            snd.close()
+            self.assertTrue(wait_until(lambda: mitm.intercepts))
+            self.assertEqual(mitm.intercepts[-1].header["from"], "Alice")
         finally:
-            receiver.stop()
             mitm.stop()
 
     def test_18_long_message_paces_per_burst_and_reassembles(self):
