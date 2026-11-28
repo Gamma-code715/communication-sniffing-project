@@ -48,6 +48,57 @@ def wav_info(wav_bytes: bytes) -> dict:
                 "seconds": n / float(rate) if rate else 0.0}
 
 
+def downsample_wav(wav_bytes: bytes, target_rate: int = 8000) -> bytes:
+    """Resample a PCM WAV down to target_rate mono, so a long (e.g. 60 s) voice
+    message fits far fewer UDP datagrams: 44.1 kHz -> 8 kHz is ~5.5x less data,
+    which is the difference between a message that crosses this broadcast channel
+    and one the access point drops. No-op if already at or below target_rate.
+
+    A short moving average before decimation knocks down the worst aliasing;
+    speech energy sits below 4 kHz, so 8 kHz stays clearly intelligible. numpy
+    only - scipy is excluded from the packaged apps. The standard 44-byte PCM
+    header is preserved, so the autokey known-plaintext attack still applies."""
+    arr, rate = wav_to_array(wav_bytes)
+    if rate <= target_rate:
+        return wav_bytes
+    x = arr.mean(axis=1) if arr.ndim > 1 else arr          # mix down to mono
+    x = x.astype(np.float64)
+    if x.size == 0:
+        return pcm_to_wav(b"", target_rate)
+    ratio = rate / float(target_rate)
+    w = int(ratio)
+    if w > 1:
+        x = np.convolve(x, np.ones(w) / w, mode="same")    # cheap anti-alias low-pass
+    idx = np.arange(int(x.size / ratio)) * ratio
+    lo = np.floor(idx).astype(int)
+    hi = np.minimum(lo + 1, x.size - 1)
+    y = x[lo] * (1 - (idx - lo)) + x[hi] * (idx - lo)      # linear interpolation
+    pcm = np.clip(np.round(y), -32768, 32767).astype(np.int16)
+    return pcm_to_wav(pcm.tobytes(), target_rate)
+
+
+def bleep_sections(wav_bytes: bytes, n_sections: int = 3, bleep_hz: float = 1000.0,
+                   seconds: float = 0.6, volume: float = 0.22) -> bytes:
+    """Replace a few evenly spaced sections of a recording with a short tone (a
+    censor 'bleep'), at a modest volume. The MITM uses this to show, audibly, at
+    the receiver exactly which parts of a decrypted message it altered - the rest
+    of the voice still plays, and the whole message is still flagged TAMPERED by
+    the signature. Returns a WAV at the same rate and length as the input."""
+    arr, rate = wav_to_array(wav_bytes)
+    x = (arr.mean(axis=1) if arr.ndim > 1 else arr).astype(np.int16).copy()
+    seg = int(seconds * rate)
+    if seg <= 0 or x.size == 0:
+        return pcm_to_wav(x.tobytes(), rate)
+    t = np.arange(seg) / rate
+    tone = (np.sin(2 * np.pi * bleep_hz * t) * volume * 32767).astype(np.int16)
+    for k in range(max(1, n_sections)):
+        center = int((k + 1) * x.size / (max(1, n_sections) + 1))
+        start = min(max(0, center - seg // 2), max(0, x.size - seg))
+        end = min(start + seg, x.size)
+        x[start:end] = tone[:end - start]
+    return pcm_to_wav(x.tobytes(), rate)
+
+
 def wav_to_array(wav_bytes: bytes):
     with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
         rate, ch, sw = wf.getframerate(), wf.getnchannels(), wf.getsampwidth()

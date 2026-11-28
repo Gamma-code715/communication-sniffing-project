@@ -296,6 +296,32 @@ class MitmChannel:
         return net.broadcast_frame(header, parts, port=self.port, addr=self.broadcast_addr,
                                    mid=mid, unicast=unicast)
 
+    def _fetch_receiver_pubkey(self):
+        """Fetch the receiver's public key over the TCP key-exchange port. Full-mode
+        forging, tampering and RSA-breaking all need it (to wrap keys / to factor)."""
+        if not self.receiver_ip:
+            raise RuntimeError("set the receiver's IP so the MITM can fetch its public key")
+        resp, parts = net.request(self.receiver_ip, net.DEFAULT_PEER_PORT,
+                                  {"type": "pubkey_request"}, timeout=15)
+        if not parts:
+            raise RuntimeError(f"could not fetch the receiver's public key ({resp.get('type')})")
+        return RSA.import_key(parts[0])
+
+    def _send_full_as_sender(self, icpt: "Intercept", audio: bytes) -> None:
+        """Seal `audio` as a full-mode message that CLAIMS to be from icpt's sender:
+        wrapped with the receiver's REAL public key (so the receiver can unwrap and
+        play it) but SIGNED with the MITM's OWN key (so the signature will not match
+        the sender's pinned key and the receiver flags it TAMPERED). Shared by the
+        full-mode forge (real recovered audio) and the tamper (audio with bleeps)."""
+        receiver_pub = self._fetch_receiver_pubkey()
+        meta = {k: icpt.header.get(k) for k in cl.SIGNED_FIELDS}
+        meta["msg_id"] = uuid.uuid4().hex
+        sealed = cl.seal(audio, meta, receiver_pub, self.attacker_key,
+                         log=lambda m, lvl="info": self.log("  [full] " + m, "dim"))
+        header = {"type": "voice", "mode": "full", **meta, "digest": sealed.digest_hex,
+                  "src_ip": icpt.src}          # claim to come from the sender's IP
+        self._broadcast_own(header, [sealed.enc_keys, sealed.ciphertext, sealed.signature])
+
     def inject_autokey(self, from_name: str, to_name: str, audio: bytes, keyword: bytes,
                        note: str = "FORGED", src_ip: str = ""):
         header = {"type": "voice_autokey", "mode": "autokey", "from": from_name, "to": to_name,
@@ -330,59 +356,51 @@ class MitmChannel:
                             fake, icpt.recovered_keyword, note="AI-VOICE", src_ip=icpt.src)
         return str(path)
 
-    def forge_full(self, index: int, audio: bytes):
-        """Full-mode forgery: needs the receiver's public key, and is caught by the signature."""
-        if not self.receiver_ip:
-            raise RuntimeError("set the receiver's IP so the MITM can fetch its public key")
-        icpt = self.intercepts[index]
-        resp, parts = net.request(self.receiver_ip, net.DEFAULT_PEER_PORT,
-                                  {"type": "pubkey_request"}, timeout=15)
-        if not parts:
-            raise RuntimeError(f"could not fetch the receiver's public key ({resp.get('type')})")
-        receiver_pub = RSA.import_key(parts[0])
-        meta = {k: icpt.header.get(k) for k in cl.SIGNED_FIELDS}
-        meta["msg_id"] = uuid.uuid4().hex
-        self.log(f"ACTIVE ATTACK: forging a full-mode message as '{meta.get('from')}', "
-                 f"signed with the MITM's OWN key (fingerprint {resp.get('fingerprint')})", "bad")
-        sealed = cl.seal(audio, meta, receiver_pub, self.attacker_key,
-                         log=lambda m, lvl="info": self.log("  [forge] " + m, "dim"))
-        header = {"type": "voice", "mode": "full", **meta, "digest": sealed.digest_hex,
-                  "src_ip": icpt.src}        # claim to come from the sender's IP
-        self._broadcast_own(header, [sealed.enc_keys, sealed.ciphertext, sealed.signature])
-        self.log("  The receiver's pinned key for the sender will not match this "
-                 "signature, so it should be flagged TAMPERED.", "warn")
+    def forge_full(self, index: int):
+        """Full-mode forgery: re-send the RSA-broken recording AS the sender.
 
-    def tamper_full(self, index: int, n_bytes: int = 8) -> int:
-        """Edit an intercepted FULL-mode message and re-broadcast it AS the sender.
-
-        We flip a few ciphertext bytes but keep the sender's original header - its
-        signed digest and its signature included. The receiver recomputes the
-        SHA-256 digest over the changed bytes, finds it no longer matches the digest
-        the sender signed, and the signature check fails: the message is flagged
-        TAMPERED. This is the integrity (digest) demo. Pair it with Block delivery so
-        the receiver gets only this edited copy, not the clean original too."""
+        The MITM has the real voice (from 'Factor RSA-256 & decrypt'), so it can put
+        the genuine content back on the channel - but it must sign with its OWN key,
+        so the receiver's signature check still flags it TAMPERED. This shows that
+        breaking confidentiality (reading the message) does NOT break authenticity
+        (impersonating the sender in full mode)."""
         icpt = self.intercepts[index]
         if icpt.mode != "full":
-            raise RuntimeError("the digest demo needs a FULL-mode message; autokey carries no "
-                               "signature or digest to break.")
-        header = dict(icpt.header)
-        parts = list(icpt.parts)                  # [enc_keys, ciphertext, signature]
-        ct = bytearray(parts[1])
-        if not ct:
-            raise RuntimeError("this intercept has no ciphertext to edit")
-        n = min(n_bytes, len(ct))
-        step = max(1, len(ct) // n)               # spread the edits across the message
-        for i in range(n):
-            ct[min(len(ct) - 1, i * step)] ^= 0xFF
-        parts[1] = bytes(ct)
-        header["src_ip"] = icpt.src               # still looks like it came from the sender
-        self._broadcast_own(header, parts)
-        self.log(f"ACTIVE ATTACK: edited {n} ciphertext byte(s) of message "
-                 f"{str(header.get('msg_id'))[:8]} and re-broadcast it as '{header.get('from')}' "
-                 f"to '{header.get('to')}'. The sender's signed digest "
-                 f"{str(header.get('digest'))[:16]}... no longer matches the changed bytes, so the "
-                 f"receiver's signature check must flag it TAMPERED.", "bad")
-        return n
+            raise RuntimeError("full-mode message needed - autokey has no signature to defeat")
+        if not icpt.recovered_audio:
+            raise RuntimeError("break this full-mode message first (Factor RSA-256 & decrypt) "
+                               "so the forgery carries the real recovered audio")
+        self.log(f"ACTIVE ATTACK: forging a full-mode message as '{icpt.header.get('from')}' "
+                 f"with the RSA-broken audio, signed with the MITM's OWN key", "bad")
+        self._send_full_as_sender(icpt, icpt.recovered_audio)
+        self.log("  The receiver's pinned key for the sender will not match this signature, "
+                 "so it is flagged TAMPERED even though the audio is genuine.", "warn")
+
+    def tamper_full(self, index: int, n_sections: int = 3) -> int:
+        """Tamper with an intercepted FULL-mode message so the RECEIVER can hear what
+        changed. We take the RSA-broken recording, replace a few sections with a
+        bleep tone, re-seal it with the receiver's REAL public key (so it decrypts
+        and plays) and sign with the MITM's OWN key (so the signature still fails).
+        Unlike flipping ciphertext bytes - which only arrives as undecryptable
+        static - this reaches the receiver PLAYABLE: they hear the bleeps over the
+        altered sections and see the message marked TAMPERED."""
+        icpt = self.intercepts[index]
+        if icpt.mode != "full":
+            raise RuntimeError("the tamper demo needs a FULL-mode message; autokey carries no "
+                               "signature to defeat - use 'Forge AI voice' for autokey.")
+        if not icpt.recovered_audio:
+            raise RuntimeError("break this full-mode message first (Factor RSA-256 & decrypt) "
+                               "so the tamper can edit the real recovered audio")
+        bleeped = audio_io.bleep_sections(icpt.recovered_audio, n_sections)
+        path = self.dir / f"tampered_{index}.wav"
+        path.write_bytes(bleeped)
+        self.log(f"ACTIVE ATTACK: replaced {n_sections} section(s) of message "
+                 f"{str(icpt.header.get('msg_id'))[:8]} with a bleep and re-sent it as "
+                 f"'{icpt.header.get('from')}'. The receiver can play it (hearing the bleeps where "
+                 f"it was altered) but the MITM's signature does not match the sender's key, so it "
+                 f"is flagged TAMPERED.", "bad")
+        self._send_full_as_sender(icpt, bleeped)
+        return n_sections
 
     def replay(self, index: int):
         icpt = self.intercepts[index]
@@ -415,13 +433,7 @@ class MitmChannel:
         icpt = self.intercepts[index]
         if icpt.mode != "full":
             raise RuntimeError("full-mode message needed - autokey carries no RSA to factor")
-        if not self.receiver_ip:
-            raise RuntimeError("set the receiver's IP so I can fetch its public key to factor")
-        resp, parts = net.request(self.receiver_ip, net.DEFAULT_PEER_PORT,
-                                  {"type": "pubkey_request"}, timeout=15)
-        if not parts:
-            raise RuntimeError(f"could not fetch the receiver's public key ({resp.get('type')})")
-        pub = RSA.import_key(parts[0])
+        pub = self._fetch_receiver_pubkey()
         n, e = int(pub.n), int(pub.e)
         self.log(f"Fetched the receiver's public key ({n.bit_length()}-bit modulus). Factoring it "
                  f"with yafu (native sieve) - a 256-bit key falls in seconds ...", "step")

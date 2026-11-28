@@ -47,9 +47,46 @@ The **JSON header is plaintext on purpose** — it plays the role of an IP heade
 ("who it is from"). All secrets live in the binary parts. For broadcast, a frame is
 split into ≤1400-byte datagrams (`BC_CHUNK`, chosen to fit one Wi-Fi frame and avoid
 IP fragmentation), each prefixed with `struct ">4s16sII"` = magic `CS4V` + 16-byte
-`msg_id` + `n_chunks` + `index` (`net.py:36-37, 108-129`). The listener reassembles
-by `msg_id` (`BroadcastListener._take`, `net.py:204-219`) and drops half-received
-messages after 20 s.
+`msg_id` + `n_chunks` + `index` (`net.py:36-37`; `pack_chunk`, `net.py:94-95`). The
+listener reassembles by `msg_id` (`BroadcastListener._take`, `net.py:273-295`) and drops
+half-received messages after 20 s — but **refreshes that 20 s timer on each new chunk**
+(`net.py:291`), so a slow, still-arriving message is not reaped mid-transfer.
+
+---
+
+## Delivering long messages over a hostile hotspot
+
+The project description calls for **up to one-minute** voice messages, and getting those
+across a university/phone-hotspot Wi-Fi took three fixes, because such networks **drop
+broadcast and rate-limit client-to-client floods**:
+
+1. **Unicast fallback** (`broadcast_frame`'s `unicast=` list, `net.py:156-193`;
+   `peer_core.py:211, 235`). Broadcast alone never crosses these APs, so every chunk is
+   **also** sent directly to the receiver's pinned IP (twice, as cheap loss protection).
+   Full mode delivers wherever the TCP key-exchange reached; autokey uses the typed/pinned
+   IP. The broadcast copy is still sent, so the MITM keeps sniffing.
+2. **8 kHz downsampling** (`audio_io.downsample_wav`, `audio_io.py:51-77`, applied once at
+   the sender's single audio choke point `sender.py:249-251`). A 60 s message as raw
+   44.1 kHz PCM is ~5.3 MB / ~3,780 datagrams — too many for these APs, which drop enough
+   that reassembly never completes. Downsampling voice to telephone-grade 8 kHz cuts it
+   **~5.5×** (~0.96 MB / ~690 datagrams). The standard 44-byte WAV header is preserved, so
+   the autokey attack (section 5) still applies, now at the 8 kHz rate.
+3. **Per-burst pacing** (`net.py:187-195`, `BC_BURST = 64`). A sub-millisecond per-chunk
+   `sleep` rounds **up** to the OS timer tick (~15 ms on Windows), which alone stretched a
+   long send to ~60 s and tripped the receiver's 20 s reassembly timeout. Pacing is now
+   one short pause per 64-chunk (~90 KB) burst instead, independent of timer granularity.
+
+### Receiver and MITM on one laptop (co-located)
+
+When the receiver and the MITM run on the **same** machine, both bind UDP 7000, and
+Windows hands an incoming **unicast** to only one of the two sockets. On a broadcast-
+dropping hotspot the sender's unicast fallback is the only copy that arrives, so the
+receiver can get nothing. The MITM binds its socket to the laptop's **LAN IP**
+(`mitm_core.py:95-99`), which deterministically wins that unicast, then **repeats each
+captured chunk to `127.0.0.1`** (`_relay_to_local_receiver`, `mitm_core.py:118-128`) so
+the wildcard-bound receiver reassembles it too. When jamming (*Block delivery*) is on the
+MITM does **not** relay, so the jam genuinely denies the receiver. On the loopback test
+channel the relay is off, so nothing duplicates.
 
 ---
 
@@ -161,11 +198,81 @@ of the sender's real voice**.
   measures the real rate, and extrapolates: DES+AES combined ≈ **2^183 keys** →
   `format_years` reports multiples of the age of the universe.
 
-The honest summary: the **256-bit RSA is the one deliberately weak link** (small enough
-to factor offline — noted at `320-322`), but the DES+AES payload itself is not
-brute-forceable, and without factoring the RSA the sniffer never gets the keys. Autokey
-leaks because its keystream touches known plaintext; full mode's keys never travel in a
-crackable form.
+The honest summary: the **256-bit RSA is the one deliberately weak link**, but the
+DES+AES payload itself is not brute-forceable, and *passively* the sniffer never gets the
+keys. Autokey leaks because its keystream touches known plaintext; full mode's keys never
+travel in a crackable form. The way in is not the ciphers — it is **factoring the small
+RSA modulus**, done next.
+
+---
+
+## 6b. How the MITM actually breaks full mode — factoring RSA-256 (`break_rsa`, `mitm_core.py:424-456`)
+
+DES and AES are strong, but their session keys ride inside a **256-bit RSA block**, and a
+256-bit modulus is small enough to factor on a laptop. That is the whole break — recover
+the receiver's private key by factoring, then unwrap the session keys and decrypt. Steps,
+in code:
+
+1. **Fetch the receiver's public key** `(n, e)` over the trusted TCP port
+   (`_fetch_receiver_pubkey`, `mitm_core.py:299-308`) — the same `pubkey_request` the
+   key exchange uses. `n` is public by definition; nothing secret is sent here.
+2. **Factor the modulus** `n = p · q` (`factoring.factor_semiprime`, called at
+   `mitm_core.py:447`). The factorer shells out to **yafu** (`yafu-windows-avx2.exe`, a
+   native SIQS/NFS siever bundled in `_internal/tools/`); a 256-bit semiprime falls in
+   **seconds**. `factoring.py` parses yafu's `P<n>/C<n>` output back into the two primes,
+   with a pure-Python Pollard-rho fallback if yafu is unavailable.
+3. **Rebuild the private key.** With `p` and `q` known, the private exponent is
+   `d = e⁻¹ mod (p-1)(q-1)` (`inverse`, `mitm_core.py:448`), and
+   `RSA.construct((n, e, d, p, q))` rebuilds the *receiver's* full private key
+   (`449-451`; it retries with `p`/`q` swapped because pycryptodome requires `p < q`).
+4. **Unwrap and decrypt.** `cl.unwrap_keys` opens the two RSA blocks with that rebuilt
+   key → the DES and AES session keys (`454`); then `aes_decrypt` + `des_decrypt` recover
+   the original WAV (`456`). The plaintext voice is saved and stored on the intercept as
+   `recovered_audio` (`458-460`).
+
+The lesson for the report: strong symmetric ciphers do not help if their keys are wrapped
+in an RSA key that is too small. The DES+AES "unbreakable" payload is wide open the moment
+its 256-bit RSA carrier is factored — key size is the weakest link, not the algorithm.
+
+### Why a 256-bit modulus factors in seconds — but 2048-bit never would
+
+The obvious objection for the report: if "factoring is hard" is what makes RSA safe, how
+does yafu win in seconds? Two reasons.
+
+**256 bits is tiny.** Real systems use 2048-bit keys or larger; this project uses 256 on
+purpose as the planted weak link.
+
+| | bits of `n` | digits of `n` | each prime |
+|---|---|---|---|
+| This project | 256 | ~77 decimal | ~128 bits (~38 digits) |
+| Real-world minimum | 2048 | ~617 decimal | ~1024 bits |
+
+Note this is *not* brute force: naive **trial division** (test every divisor up to `√n`)
+is hopeless even here, because `√n ≈ 2¹²⁸` is still astronomically many candidates. The
+break comes from a smarter algorithm, not from trying harder.
+
+**The sieve is sub-exponential, not exponential.** yafu's Quadratic Sieve never tests
+divisors one by one. It hunts for a **congruence of squares** — two numbers with
+`a² ≡ b² (mod n)` but `a ≢ ±b (mod n)` — because then `(a−b)(a+b)` is a multiple of `n`,
+so `gcd(a−b, n)` is a real factor, recovered in one Euclid step. It finds that congruence
+by **sieving** a range of values for *smooth* ones (numbers that factor completely over a
+small fixed prime base), then solving a linear system over GF(2) to combine enough smooth
+relations into a perfect square on both sides. Its cost grows like
+`exp(√(ln n · ln ln n))` — the square root in the exponent is the whole story:
+
+- **77-digit `n` (RSA-256):** on the order of 10⁹–10¹⁰ operations → seconds on a laptop,
+  comfortably inside the Quadratic Sieve's practical range (~100 digits).
+- **617-digit `n` (RSA-2048):** the same formula explodes past any machine's reach for a
+  human lifetime — and for inputs that large yafu switches to the Number Field Sieve,
+  which is faster still but remains far out of range (record factorings top out near
+  250 digits after multi-year global efforts).
+
+So nothing about RSA itself is broken: the algorithm is identical at both sizes — only the
+modulus shrank, from "longer than the age of the universe" to "a coffee break." The
+age-of-the-universe figure the `brute_force_demo` prints above guards the DES/AES keyspace
+and a *real*-size key; it never protected this 256-bit carrier.
+
+Once `recovered_audio` is set, the MITM can also **re-send** that content (section 7).
 
 ---
 
@@ -182,6 +289,29 @@ crackable form.
 - The forged WAV is broadcast as the sender via `inject_autokey`, with the recovered
   keyword and the `src_ip` spoof (`281-282`). Autokey has no signature, so the receiver
   cannot tell.
+
+---
+
+## 7b. Full-mode forge and tamper — re-using the RSA-broken audio
+
+Both now build on section 6b: they re-send the **real recovered audio**, so the MITM must
+first have run *Factor RSA-256 & decrypt*. They share one helper, `_send_full_as_sender`
+(`mitm_core.py:310-324`): it fetches the receiver's **real** public key, re-seals the
+audio with `cl.seal` using that key but **signs with the MITM's own key**
+(`self.attacker_key`), and broadcasts it as the sender (spoofed `src_ip`). Because the
+keys are wrapped with the receiver's real public key, the receiver **can unwrap and play**
+the audio — but the signature is the MITM's, so it never matches the sender's pinned key.
+
+- **Full forge** (`forge_full`, `mitm_core.py:359-377`) re-sends `recovered_audio`
+  unchanged. Point made: breaking **confidentiality** (reading the message) does *not*
+  break **authenticity** — the receiver plays the genuine voice yet flags it `TAMPERED`.
+- **Tamper** (`tamper_full`, `mitm_core.py:379-401`) first runs the recovered WAV through
+  `audio_io.bleep_sections` (`audio_io.py:80-96`), which overwrites a few evenly-spaced
+  time slices with a modest 1 kHz **bleep** (replaced in place, same length and rate),
+  then sends it the same way. The receiver plays the sender's voice with audible bleeps
+  over the altered parts **and** marks it `TAMPERED`, so the tampering is both *heard* and
+  *caught*. (The earlier version flipped ciphertext bytes, which arrived as undecryptable
+  static; re-sealing makes the tamper playable so the demo is concrete.)
 
 ---
 
@@ -210,12 +340,15 @@ of blocking, it **poisons reassembly**:
 ## 9. How the receiver detects tampering and forgery — `peer_core._receive_voice:309-372`
 
 **Tampering (integrity).** The signature covers `{from, to, msg_id, timestamp}` +
-`enc_keys` + `ciphertext`. Change any of those and the recomputed digest ≠ what the
-sender signed, so `rsa_verify` fails → **`STATUS_TAMPERED`** (`328-331`). Also flagged
-TAMPERED if the signature is valid but `to` ≠ this receiver, or decryption errored —
-redirected or damaged (`332-336`). As evidence, the header carries the sender's claimed
-`digest`, and the receiver logs **original vs computed digest** side by side when they
-differ (`366-368`).
+`enc_keys` + `ciphertext`, so trust is really a signature check. The MITM's tamper and
+full forge (section 7b) re-seal with the receiver's real public key but sign with the
+**MITM's own** key, so `rsa_verify` against the sender's pinned key fails →
+**`STATUS_TAMPERED`** — while the audio still decrypts and **plays** (bleeps and all),
+because it was wrapped with the receiver's real key. A message is also flagged TAMPERED if
+the signature is valid but `to` ≠ this receiver, or if decryption errored — redirected or
+damaged. (When a message instead carries the *sender's* original signed header but altered
+bytes, the recomputed digest differs from the header's `digest` and the receiver logs
+**original vs computed digest** side by side.)
 
 **Forgery (authenticity).** Trust is bound to the **pinned public key** from the
 one-time TCP exchange (`pin_contact`, `160-175`; `approve_contact` asks the user before

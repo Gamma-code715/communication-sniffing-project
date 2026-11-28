@@ -97,8 +97,8 @@ class MitmApp(TkApp):
                                          variable=self.block_var, command=self.toggle_block)
         self.block_chk.grid(row=7, column=0, sticky="w", pady=(px(self.root, 10), 0))
         self.forge_label = ttk.Label(body, style="Helper.TLabel", text=(
-            "Cryptanalyse an autokey message first - that recovers the keyword and a "
-            "sample of the sender's voice."))
+            "Autokey: Cryptanalyse first to recover the keyword and voice. Full mode: "
+            "Factor RSA-256 & decrypt first - forge and tamper re-use that recovered audio."))
         self.forge_label.grid(row=8, column=0, sticky="w", pady=(px(self.root, 6), 0))
 
         # ---- Intercepted traffic (right)
@@ -365,18 +365,21 @@ class MitmApp(TkApp):
         icpt = self._selected()
         if not icpt or not self.chan:
             return
+        if not icpt.recovered_audio:
+            messagebox.showwarning("Break it first", "Full-mode forge re-sends the REAL recovered "
+                                   "audio. Press 'Factor RSA-256 & decrypt' on this message first.")
+            return
         ip = self.recv_ip.get().strip()
         if not ip:
             messagebox.showwarning("Receiver IP", "Type the receiver's IP so the MITM can fetch "
                                                   "its public key for a full-mode forgery.")
             return
         self.chan.receiver_ip = ip
-        # the forged audio is irrelevant - the signature rejects it either way
-        audio = audio_io.make_tone(seconds=4, freqs=(900.0, 600.0))
-        self.background(self.chan.forge_full, icpt.index, audio,
+        self.background(self.chan.forge_full, icpt.index,
                         done=lambda _r: messagebox.showinfo(
-                            "Forged (full)", "Broadcast a full-mode forgery. The receiver's "
-                                             "signature check should flag it TAMPERED."))
+                            "Forged (full)", "Re-sent the RSA-broken audio as the sender. The "
+                            "receiver can play the real voice, but the MITM's signature does not "
+                            "match the sender's key, so it is flagged TAMPERED."))
 
     def replay(self):
         if not self._require_active():
@@ -395,21 +398,30 @@ class MitmApp(TkApp):
         if not icpt or not self.chan:
             return
         if icpt.mode != "full":
-            messagebox.showinfo("Tamper (digest demo)", (
-                "Select a FULL-mode message. Autokey has no signature or digest, so there is "
-                "nothing to break - use 'Forge AI voice' for autokey instead."))
+            messagebox.showinfo("Tamper demo", (
+                "Select a FULL-mode message. Autokey has no signature to defeat - "
+                "use 'Forge AI voice' for autokey instead."))
             return
-        self.chan.receiver_ip = self.recv_ip.get().strip()       # unicast the edited copy too
+        if not icpt.recovered_audio:
+            messagebox.showwarning("Break it first", "Tamper edits the REAL recovered audio. "
+                                   "Press 'Factor RSA-256 & decrypt' on this message first.")
+            return
+        ip = self.recv_ip.get().strip()
+        if not ip:
+            messagebox.showwarning("Receiver IP", "Type the receiver's IP so the MITM can fetch "
+                                                  "its public key to re-seal the tampered audio.")
+            return
+        self.chan.receiver_ip = ip
         try:
             n = self.chan.tamper_full(icpt.index)
         except Exception as exc:
             messagebox.showerror("Tamper", str(exc))
             return
         messagebox.showinfo("Tampered & resent", (
-            f"Edited {n} byte(s) of the encrypted message and re-broadcast it as "
-            f"'{icpt.header.get('from')}'.\n\nThe receiver recomputes the SHA-256 digest over the "
-            f"changed bytes, sees it differ from the digest the sender signed, and the signature "
-            f"check fails - so it is flagged TAMPERED, with both digests shown.\n\n"
+            f"Replaced {n} section(s) of the real audio with a bleep and re-sent it as "
+            f"'{icpt.header.get('from')}'.\n\nThe receiver CAN play it - they hear the sender's "
+            f"voice with bleeps over the altered parts - but the MITM signed with its own key, so "
+            f"the signature check fails and the message is flagged TAMPERED.\n\n"
             f"Tip: turn on 'Block delivery' first so the receiver gets only this tampered copy."))
 
 

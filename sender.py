@@ -247,6 +247,7 @@ class SenderApp(TkApp):
                 messagebox.showerror("Load WAV", f"Not a usable PCM WAV file:\n{exc}")
 
     def _set_audio(self, wav, source):
+        wav = audio_io.downsample_wav(wav, 8000)   # 8 kHz keeps a 60 s message small enough to cross the UDP channel
         self.audio = wav
         info = audio_io.wav_info(wav)
         self.audio_label.config(foreground="#1E7B34",

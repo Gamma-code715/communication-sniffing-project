@@ -36,6 +36,14 @@ Because a shout can only be so loud, Alice breaks the parcel into many small
 **numbered slips** and shouts them one by one. Bob collects all the slips with the same
 ID and puts them back in order. (See `diagram_frame_and_jam.svg` for a picture of this.)
 
+A one-minute recording would be thousands of slips — too many for a busy Wi-Fi to carry
+without dropping some, and a few dropped slips mean Bob can never finish the parcel. So
+Alice first shrinks the recording to **telephone quality** (still perfectly clear speech,
+just not music-grade), which cuts it to about a fifth of the slips. She also shouts each
+slip **straight at Bob** as well as to the whole room, because some networks quietly ignore
+"to the whole room" shouts — this way the message still reaches Bob, while the room copy
+keeps Eve able to listen.
+
 There are **two ways** Alice can lock the contents, and the whole project is really a
 comparison of the two:
 
@@ -104,26 +112,61 @@ That voice sample is the ammunition for the next attack.
 
 ---
 
-## Why Eve *cannot* break the strong mode
+## Why *listening* and *guessing* get Eve nowhere
 
-She tries two things and both fail:
+Two obvious attacks both fail:
 
-- **Opening the key lockbox.** The two box-keys were sealed with *Bob's* padlock. Eve
-  only has her own. She cannot open it — only Bob can. So she never gets the keys.
+- **Opening the key lockbox directly.** The two box-keys were sealed with *Bob's* padlock.
+  Eve only has her own. She cannot open it — only Bob can. So she never gets the keys.
 - **Guessing the keys by brute force.** The project actually *measures* how fast a laptop
   can try keys, then calculates how long trying them all would take: the two boxes
   together have so many possible keys that it would take **longer than the age of the
   universe**, many times over. It is not going to happen.
 
 She can confirm the locked box "looks like pure random noise" with statistics — there's
-no pattern to grab onto. The one genuinely weak spot is that the project uses a
-deliberately *small* lockbox padlock (256-bit RSA) that a determined mathematician could
-pick apart offline — and the report is honest about that. But just by *listening*, Eve
-gets nothing.
+no pattern to grab onto. So the DES and AES boxes themselves are solid.
 
-**The lesson:** the weak mode leaks because its secret is tangled up with something Eve
-already knows (the letterhead). The strong mode's secret keys never travel in a form she
-can crack.
+## How Eve *does* break the strong mode — picking the small padlock (factoring RSA)
+
+There is one deliberately weak link, and the whole report hinges on it: **Bob's padlock
+is far too small.** A real padlock like this is built from a gigantic number that is
+secretly two big prime numbers multiplied together. Its safety depends on nobody being
+able to work *backwards* from the big number to those two secret primes. For a proper-size
+padlock that is hopeless. But this project uses a deliberately tiny one (256-bit RSA), and
+for a number that small a laptop **can** work backwards and find the two primes in
+**seconds**.
+
+Here is Eve's attack, step by step:
+
+1. **Grab Bob's padlock.** The padlock (his *public* key) is public on purpose — Eve just
+   asks Bob's app for it, exactly like a normal sender would before the handshake.
+2. **Split the number.** She feeds the padlock's big number to a fast factoring tool
+   (*yafu*) that splits it back into its two secret primes.
+3. **Rebuild Bob's private key.** With those two primes she can reconstruct *Bob's own
+   private key* — the very thing only Bob was supposed to have.
+4. **Open everything.** Now she opens the key lockbox, takes the two box-keys, opens Box 2
+   and Box 1, and hears the real recording.
+
+**But isn't factoring supposed to be impossible?** Fair question — and for a *real* padlock
+it basically is. A full-size padlock's number is so colossal that there is no clever way in,
+and simply trying the possibilities one by one would take **longer than the age of the
+universe** — the very same wall the brute-force attacks hit. Two things let this one fall:
+
+1. **It's deliberately tiny.** A real padlock uses a number hundreds of digits long; this
+   project uses one about a quarter of that size, on purpose, as the thing the report is
+   meant to crack.
+2. **The tool doesn't guess — it takes a shortcut.** It never dumbly tries every possibility.
+   It uses a mathematical trick (called a *sieve*) that is dramatically faster — but the
+   shortcut only *stays* fast for small numbers. Make the number full-size again and even the
+   shortcut dies, back past the age of the universe.
+
+So RSA itself is **not** broken. A real padlock is still perfectly safe; this one was simply
+built small enough that the shortcut finishes in the time it takes to get a coffee.
+
+**The lesson:** the strong ciphers (DES, AES) were never the problem — the problem is that
+their keys were locked inside a padlock that was too small to be safe. A strong lock on a
+weak key is still a weak system. (Autokey leaks for a different reason: its secret is
+tangled up with the letterhead Eve already knows.)
 
 ---
 
@@ -167,17 +210,19 @@ Bob reassembles noise and Eve reassembles the real thing.
 
 This is the payoff — the whole point of the strong mode.
 
-- **Tampering:** Alice's wax seal is tied to the *exact contents* of the parcel. If Eve
-  changes a single thing — the audio, the "to" field, anything the seal covers — the
-  seal no longer matches. Bob recomputes it, sees the mismatch, and marks the message
-  **TAMPERED**. He even shows the original seal value next to the one he computed so you
-  can see they differ.
+- **Tampering (and you can hear it):** once Eve has broken the padlock (above) she has the
+  real recording. She **bleeps out a few sections** of it — replaces short stretches with
+  a soft beep — re-locks it with Bob's real padlock, and stamps it with *her own* seal. Bob
+  can open and **play** it, so he actually *hears* the sender's voice with bleeps over the
+  altered parts — but the seal is Eve's, not Alice's, so he marks it **TAMPERED**. The
+  message is both heard *and* caught.
 
-- **Forgery:** Suppose Eve builds a whole new parcel and tries to seal it. She can only
-  make it with *her own* seal, because she doesn't have Alice's. Bob checks it against
-  **Alice's known seal** (the one tied to the padlock from that trusted handshake) — it
-  doesn't match → **TAMPERED**. And faking the *address label* to show Alice's IP doesn't
-  help: Bob trusts the **seal, not the label**.
+- **Forgery:** Eve can even put the *genuine* recording back on the channel unchanged. It
+  still fails, for the same reason: she can only stamp it with *her own* seal, because she
+  doesn't have Alice's. Bob checks it against **Alice's known seal** (the one tied to the
+  padlock from that trusted handshake) — it doesn't match → **TAMPERED**. So breaking the
+  *secrecy* of a message does **not** let Eve pretend to be Alice. And faking the *address
+  label* to show Alice's IP doesn't help: Bob trusts the **seal, not the label**.
 
 - **The one unforgeable moment:** everything hinges on that first private handshake,
   where Bob pinned Alice's real padlock. If someone later tries to replace Alice's pinned
@@ -194,6 +239,9 @@ This is the payoff — the whole point of the strong mode.
 ## One-line summary
 
 > Shouting in a room is fine **if** the message is locked and sealed in a way only the
-> real two people can produce. The strong mode does that and catches every forgery. The
-> weak mode skips the seal to save effort — and the attacker walks right through it,
-> jamming the real message, reading it first, and even speaking in the victim's voice.
+> real two people can produce. Strong mode's seal catches every forgery and every edit —
+> even after Eve picks its deliberately tiny padlock and reads the message, she still
+> cannot *stamp Alice's seal*, so Bob always catches her. Weak mode skips the seal to save
+> effort — and the attacker walks right through it, jamming the real message, reading it
+> first, and even speaking in the victim's voice. **Reading a message and being able to
+> fake one are two different powers; only the seal stops the second.**

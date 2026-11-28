@@ -36,6 +36,7 @@ MAX_TOTAL = 512 << 20         # 512 MB
 _BC_MAGIC = b"CS4V"
 _BC_PREFIX = struct.Struct(">4s16sII")   # magic, msg_id, n_chunks, index
 BC_CHUNK = 1400               # fits one Wi-Fi frame, so no IP fragmentation
+BC_BURST = 64                 # chunks sent back-to-back before a pacing pause (~90 KB)
 _BC_STALE = 20.0              # drop half-received messages after this many seconds
 JAM_TAG = b"CS4!JAMv"        # marks a MITM jam chunk, so the MITM skips its own noise
 
@@ -154,7 +155,7 @@ def _bcast_socket(src_ip: str):
 
 def broadcast_frame(header: dict, parts=(), port: int = BROADCAST_PORT,
                     addr: str = "255.255.255.255", chunk_size: int = BC_CHUNK,
-                    gap: float = 0.0002, mid: bytes | None = None, unicast=()):
+                    gap: float = 0.001, mid: bytes | None = None, unicast=()):
     """Split one frame into datagrams and send them out every interface.
     Returns (msg_id, n_chunks, bytes). Pass `mid` to choose the datagram id up
     front (the MITM needs it before sending).
@@ -183,7 +184,15 @@ def broadcast_frame(header: dict, parts=(), port: int = BROADCAST_PORT,
                         uni.sendto(pkt, (ip, int(port)))
                     except OSError:
                         pass
-            if gap:
+            # Pace once per burst, not per chunk. A sub-millisecond per-chunk sleep
+            # is rounded up to the OS timer tick (~15 ms on Windows), which turned a
+            # 1-minute (~4000-chunk) message into a ~60 s send - and the receiver's
+            # 20 s reassembly timer then dropped it, so it "never arrived". A ~90 KB
+            # burst stays well under the sockets' buffers.
+            # shortcut: broadcast chunks go out once (unicast twice), so if a 90 KB burst
+            # overflows a stalled receiver a broadcast-only chunk is lost with no retransmit
+            # and the MITM's sniff of that message fails; lower BC_BURST if that shows up.
+            if gap and (i + 1) % BC_BURST == 0:
                 time.sleep(gap)
     finally:
         for s, _ in socks:
@@ -287,7 +296,9 @@ class BroadcastListener:
         if self.on_chunk and self.on_chunk(mid, n, index, payload, src):
             return                                       # consumer handled it (e.g. jamming)
         slot = self._partial.setdefault(mid, {"n": n, "chunks": {}, "t": time.time()})
-        slot["chunks"][index] = payload
+        if index not in slot["chunks"]:
+            slot["t"] = time.time()      # refresh on real progress so a slow sender isn't reaped;
+        slot["chunks"][index] = payload  # a repeated index (duplicate/jam) must not pin the slot open
         if len(slot["chunks"]) == n:
             self._partial.pop(mid, None)
             blob = b"".join(slot["chunks"][i] for i in range(n))

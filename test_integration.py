@@ -337,29 +337,64 @@ class TestBroadcastScenarios(unittest.TestCase):
         finally:
             mitm.stop()
 
-    # --- editing a full message is caught by the signed digest ---------------
-    def test_14_tampered_full_message_is_caught_by_the_digest(self):
+    # --- tampering reaches the receiver PLAYABLE but still flagged TAMPERED ---
+    def test_14_tampered_full_message_is_playable_and_flagged(self):
         import crypto_layers as cl
+        import net
         port = free_udp_port()
         bob = self._peer("Bob", port, listen=True)
+        orig_req = net.request
+        net.request = lambda ip, p, hdr, **k: ({"type": "pubkey"}, [bob.public_key.export_key()])
         try:
             alice = self._peer("Alice", port)
             bob.pin_contact("Alice", alice.public_key.export_key(), LOOPBACK, 0)
-            # Build the real full-mode message and hand it to the MITM as an intercept.
             meta = {"from": "Alice", "to": "Bob", "msg_id": "edit1", "timestamp": "t"}
             sealed = cl.seal(self.voice, meta, bob.public_key, alice.private_key)
             header = {"type": "voice", "mode": "full", **meta, "digest": sealed.digest_hex}
             parts = [sealed.enc_keys, sealed.ciphertext, sealed.signature]
             mitm = mc.MitmChannel(port=port, log=quiet, broadcast_addr=LOOPBACK,
                                   data_root=self.tmp, receiver_ip=LOOPBACK)
-            mitm._add_intercept(header, parts, ("1.2.3.4", 7000))
-            mitm.tamper_full(0)                                      # edit a few bytes + resend
+            icpt = mitm._add_intercept(header, parts, ("1.2.3.4", 7000))
+            icpt.recovered_audio = self.voice            # as if 'Factor RSA-256 & decrypt' had run
+            mitm.tamper_full(0)                          # bleep sections + re-seal + resend
             self.assertTrue(wait_until(lambda: bob.inbox))
             msg = bob.inbox[-1]
-            self.assertEqual(msg.status, pc.STATUS_TAMPERED)
-            self.assertEqual(msg.original_digest, sealed.digest_hex)  # what the sender signed
-            self.assertNotEqual(msg.digest_hex, msg.original_digest)  # differs after the edit
+            self.assertEqual(msg.status, pc.STATUS_TAMPERED)   # MITM's signature does not match Alice
+            self.assertIsNotNone(msg.audio)                    # yet it decrypts and plays
+            self.assertNotEqual(msg.audio, self.voice)         # the audio was altered (bleeped)
+            self.assertEqual(audio_io.wav_info(msg.audio)["seconds"],
+                             audio_io.wav_info(self.voice)["seconds"])  # same length
         finally:
+            net.request = orig_req
+            bob.stop()
+
+    # --- full-mode forge re-sends the RSA-broken audio, still caught ----------
+    def test_20_full_forge_resends_real_audio_but_is_flagged(self):
+        import crypto_layers as cl
+        import net
+        port = free_udp_port()
+        bob = self._peer("Bob", port, listen=True)
+        orig_req = net.request
+        net.request = lambda ip, p, hdr, **k: ({"type": "pubkey"}, [bob.public_key.export_key()])
+        try:
+            alice = self._peer("Alice", port)
+            bob.pin_contact("Alice", alice.public_key.export_key(), LOOPBACK, 0)
+            meta = {"from": "Alice", "to": "Bob", "msg_id": "forge1", "timestamp": "t"}
+            sealed = cl.seal(self.voice, meta, bob.public_key, alice.private_key)
+            header = {"type": "voice", "mode": "full", **meta, "digest": sealed.digest_hex}
+            mitm = mc.MitmChannel(port=port, log=quiet, broadcast_addr=LOOPBACK,
+                                  data_root=self.tmp, receiver_ip=LOOPBACK)
+            icpt = mitm._add_intercept(header, [sealed.enc_keys, sealed.ciphertext, sealed.signature],
+                                       ("1.2.3.4", 7000))
+            self.assertRaises(RuntimeError, mitm.forge_full, 0)   # must break RSA first
+            icpt.recovered_audio = self.voice                    # as if RSA had been broken
+            mitm.forge_full(0)
+            self.assertTrue(wait_until(lambda: bob.inbox))
+            msg = bob.inbox[-1]
+            self.assertEqual(msg.status, pc.STATUS_TAMPERED)     # genuine audio, forged signature
+            self.assertEqual(msg.audio, self.voice)              # the real recovered voice, re-sent
+        finally:
+            net.request = orig_req
             bob.stop()
 
     # --- the MITM factors the weak RSA and opens full mode -------------------
@@ -422,6 +457,59 @@ class TestBroadcastScenarios(unittest.TestCase):
         finally:
             receiver.stop()
             mitm.stop()
+
+    def test_18_long_message_paces_per_burst_and_reassembles(self):
+        # Regression: a per-chunk sub-ms sleep rounds up to ~15 ms on Windows, so a
+        # ~4000-chunk (1-minute) message took ~60 s to send and the receiver dropped
+        # it after 20 s. Pacing must be per burst (not per chunk), and the whole
+        # many-chunk frame must still reassemble.
+        import net
+        port = free_udp_port()
+        got = []
+        receiver = net.BroadcastListener(port=port, handler=lambda h, p, a: got.append((h, p)))
+        receiver.start()
+        payload = b"L" * (200 * net.BC_CHUNK)           # ~200 chunks: several bursts
+        sleeps = []
+        orig_sleep = time.sleep
+        time.sleep = lambda s: sleeps.append(s)         # count pacing pauses, don't actually wait
+        try:
+            _, n, _ = net.broadcast_frame({"type": "voice"}, [payload], port=port, addr=LOOPBACK)
+        finally:
+            time.sleep = orig_sleep
+        try:
+            self.assertGreater(n, 100)
+            self.assertLessEqual(len(sleeps), n // net.BC_BURST + 1)   # not one sleep per chunk
+            self.assertTrue(wait_until(lambda: got))
+            self.assertEqual(got[-1][1][0], payload)                  # reassembled intact
+        finally:
+            receiver.stop()
+
+    def test_19_slow_sender_is_not_reaped_midflight(self):
+        # Regression for the receiver half of the fix: while a multi-chunk message is
+        # still arriving, each new chunk must refresh its reassembly timer, so a sweep
+        # that lands between chunks does not drop the half-built message. Driven through
+        # _take/_drop_stale directly with a tiny _BC_STALE so it runs in a fraction of a second.
+        import net
+        received = []
+        lis = net.BroadcastListener(handler=lambda h, p, a: received.append(p))
+        old_stale = net._BC_STALE
+        net._BC_STALE = 0.3
+        try:
+            payload = b"Z" * (2 * net.BC_CHUNK + 500)
+            blob = net.frame_bytes({"type": "voice"}, [payload])
+            chunks = [blob[i:i + net.BC_CHUNK] for i in range(0, len(blob), net.BC_CHUNK)]
+            self.assertGreaterEqual(len(chunks), 3)
+            mid, src = b"\x07" * 16, ("10.0.0.5", 7000)
+            feed = lambda i: lis._take(net.pack_chunk(mid, len(chunks), i, chunks[i]), src)
+            feed(0)
+            time.sleep(0.2); lis._drop_stale()
+            feed(1)
+            time.sleep(0.2); lis._drop_stale()      # ~0.4 s since chunk 0 > _BC_STALE: kept only if refreshed
+            for i in range(2, len(chunks)):
+                feed(i)
+            self.assertEqual(received, [[payload]])  # completed, not reaped
+        finally:
+            net._BC_STALE = old_stale
 
 
 if __name__ == "__main__":

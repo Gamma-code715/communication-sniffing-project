@@ -116,6 +116,30 @@ class TestAutokey(unittest.TestCase):
         ct = autokey.autokey_encrypt(b"key", b"this is not a wav file at all, just text bytes here!!")
         self.assertIsNone(autokey.break_autokey(ct))
 
+    def test_17_downsample_shrinks_audio_but_keeps_it_usable(self):
+        tone = audio_io.make_tone(seconds=2.0, rate=44100)      # ~176 KB of 44.1 kHz PCM
+        small = audio_io.downsample_wav(tone, 8000)
+        info = audio_io.wav_info(small)
+        self.assertEqual(info["rate"], 8000)
+        self.assertAlmostEqual(info["seconds"], 2.0, places=1)  # same duration
+        self.assertLess(len(small), len(tone) // 5)             # ~5.5x fewer bytes
+        self.assertEqual(small[:4], b"RIFF")                    # standard WAV header kept
+        self.assertEqual(audio_io.downsample_wav(small, 8000), small)   # no-op at/below target
+        # the autokey known-plaintext attack still applies to the smaller WAV
+        result = autokey.break_autokey(autokey.autokey_encrypt(b"pw", small))
+        self.assertIsNotNone(result)
+        self.assertEqual(result[3], 8000)                       # recovered at the 8 kHz rate
+
+    def test_18_bleep_sections_edits_audio_in_place(self):
+        tone = audio_io.make_tone(seconds=3.0, rate=8000)
+        bleeped = audio_io.bleep_sections(tone, n_sections=3)
+        self.assertEqual(audio_io.wav_info(bleeped)["rate"], 8000)
+        self.assertEqual(len(bleeped), len(tone))               # same length (sections replaced in place)
+        self.assertNotEqual(bleeped, tone)                      # something changed
+        a, _ = audio_io.wav_to_array(bleeped)
+        b, _ = audio_io.wav_to_array(tone)
+        self.assertTrue((a == b).any())                         # only SECTIONS changed, not the whole clip
+
 
 class TestStaleV1Data(unittest.TestCase):
     """v1 (RSA-2048) and v2 (RSA-256) share ~/.cs401_voice. A leftover 2048-bit
