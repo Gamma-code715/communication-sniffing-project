@@ -282,6 +282,14 @@ class BroadcastListener:
             except Exception as exc:
                 self.on_error(exc)
 
+    def inject(self, data: bytes, src) -> None:
+        """Feed a datagram captured off the wire (by the ARP-spoof sniffer) into the same
+        reassembly path as the socket loop, so the MITM intercepts it identically."""
+        try:
+            self._take(data, src)
+        except Exception as exc:
+            self.on_error(exc)
+
     def _take(self, data: bytes, src) -> None:
         # Age out half-received messages by packet count too, not only on the
         # 0.5 s socket timeout: a gapless flood would otherwise never trigger a

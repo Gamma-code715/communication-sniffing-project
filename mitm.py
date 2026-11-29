@@ -22,6 +22,7 @@ from tkinter import messagebox, ttk
 import analysis
 import audio_io
 import net
+import stt
 from crypto_layers import DATA_HOME
 from gui_common import (BORDER, CONSOLE_BG, INK, MITM_ACCENT, TkApp, labeled_entry, px, read_port,
                         show_histogram_window)
@@ -33,6 +34,7 @@ class MitmApp(TkApp):
         super().__init__(root, "[MITM] Interceptor — Secure Voice", MITM_ACCENT)
         self.chan: MitmChannel | None = None
         self.iid_by_index = {}
+        self.recorder = audio_io.Recorder()      # for Record & forge (record -> text -> voice)
         self.attack_mode = tk.StringVar(value="passive")
         self.build_header("Interceptor", "Step 1: press Start sniffing.", "offline", code="INTERCEPT")
         self._build(port)
@@ -66,6 +68,24 @@ class MitmApp(TkApp):
         self.mode_label = ttk.Label(body, style="Helper.TLabel", text="")
         self.mode_label.grid(row=2, column=0, columnspan=6, sticky="w", pady=(px(self.root, 4), 0))
 
+        sp = ttk.Frame(body)
+        sp.grid(row=3, column=0, columnspan=6, sticky="w", pady=(px(self.root, 8), 0))
+        ttk.Label(sp, text="ARP-spoof (hotspot that drops broadcast):").pack(side="left", padx=(0, 8))
+        ttk.Label(sp, text="Sender IP").pack(side="left", padx=(0, 4))
+        self.arp_sender_ip = ttk.Combobox(sp, width=14)      # editable; filled by ARP-scan
+        self.arp_sender_ip.pack(side="left", padx=(0, 8))
+        self.arp_scan_btn = ttk.Button(sp, text="\U0001f50e ARP-scan hosts", command=self.arp_scan)
+        self.arp_scan_btn.pack(side="left", padx=(0, 8))
+        self.arp_start_btn = ttk.Button(sp, text="Start ARP-spoof", command=self.start_arp)
+        self.arp_start_btn.pack(side="left")
+        self.arp_stop_btn = ttk.Button(sp, text="Stop", command=self.stop_arp, state="disabled")
+        self.arp_stop_btn.pack(side="left", padx=(6, 0))
+        ttk.Label(body, style="Helper.TLabel", text=(
+            "ARP-spoof puts this laptop in the path to intercept when broadcast is dropped. "
+            "ARP-scan lists live devices so you can pick the Sender; the Receiver is the 'Receiver "
+            "IP' field above (or Scan for receiver). Needs npcap installed and run as administrator.")
+            ).grid(row=4, column=0, columnspan=6, sticky="w", pady=(px(self.root, 4), 0))
+
         # ---- Active attack (left)
         wrap, body = self.section(main, "Tamper & forge")
         wrap.grid(row=1, column=0, sticky="nsew", pady=(0, gap), padx=(0, gap))
@@ -80,6 +100,9 @@ class MitmApp(TkApp):
         self.voice_var = tk.StringVar(value="1")
         ttk.Combobox(vf, textvariable=self.voice_var, values=("1", "2"), state="readonly",
                      width=3).pack(side="left")
+        self.rec_forge_btn = ttk.Button(vf, text="\U0001f3a4 Record & forge", style="Danger.TButton",
+                                        command=self.record_forge)
+        self.rec_forge_btn.pack(side="left", padx=(12, 0))
         self.forge_ai_btn = ttk.Button(body, text="\U0001f5e3 Forge AI voice → broadcast",
                                         style="Danger.TButton", command=self.forge_ai)
         self.forge_ai_btn.grid(row=3, column=0, sticky="ew", pady=(px(self.root, 10), 2))
@@ -143,7 +166,7 @@ class MitmApp(TkApp):
         active = self.attack_mode.get() == "active"
         state = (tk.NORMAL if active else tk.DISABLED)
         for btn in (self.forge_ai_btn, self.forge_full_btn, self.replay_btn, self.tamper_btn,
-                    self.block_chk):
+                    self.rec_forge_btn, self.block_chk):
             btn.config(state=state)
         if not active:                          # blocking is an active attack; turn it off in Passive
             self.block_var.set(False)
@@ -174,6 +197,47 @@ class MitmApp(TkApp):
             messagebox.showinfo("Start first", "Press Start sniffing before scanning the network.")
             return
         self.background(self.chan.discover_receivers, done=self._scan_done, busy=[self.scan_btn])
+
+    def start_arp(self):
+        if not self.chan:
+            messagebox.showwarning("Not sniffing", "Press Start sniffing first.")
+            return
+        s_ip, r_ip = self.arp_sender_ip.get().strip(), self.recv_ip.get().strip()
+        if not (s_ip and r_ip):
+            messagebox.showwarning("Need both IPs", "Enter the Sender IP here and the Receiver IP above.")
+            return
+        try:
+            self.chan.start_arp_spoof(s_ip, r_ip)      # resolves MACs + starts; brief pause
+        except Exception as exc:
+            messagebox.showerror("ARP-spoof failed",
+                                 f"{exc}\n\nNeeds npcap installed and the MITM run as administrator.")
+            return
+        self.arp_start_btn.config(state="disabled")
+        self.arp_stop_btn.config(state="normal")
+
+    def stop_arp(self):
+        if self.chan:
+            self.chan.stop_arp_spoof()
+        self.arp_start_btn.config(state="normal")
+        self.arp_stop_btn.config(state="disabled")
+
+    def arp_scan(self):
+        if not self.chan:
+            messagebox.showwarning("Not sniffing", "Press Start sniffing first.")
+            return
+        self.background(self.chan.arp_sweep, done=self._arp_scan_done, busy=[self.arp_scan_btn])
+
+    def _arp_scan_done(self, hosts):
+        if not hosts:
+            messagebox.showinfo("ARP-scan", "No hosts found (or npcap/admin missing). "
+                                            "Enter the Sender IP manually.")
+            return
+        self.arp_sender_ip["values"] = [ip for ip, _mac in hosts]
+        lines = "\n".join(f"  {ip}\t{mac}" for ip, mac in hosts)
+        messagebox.showinfo("ARP-scan - live hosts",
+                            f"Found {len(hosts)} devices. Pick the Sender IP from the dropdown, and "
+                            f"the Receiver IP in the 'Receiver IP' field above (or use Scan for "
+                            f"receiver to name it):\n\n{lines}")
 
     def _scan_done(self, found):
         if not found:
@@ -358,6 +422,45 @@ class MitmApp(TkApp):
                         done=lambda path: messagebox.showinfo(
                             "Forged", f"Broadcast a fake voice message as "
                                       f"'{icpt.header.get('from')}'.\nSaved: {path}"))
+
+    def record_forge(self):
+        """Record a sentence in the attacker's OWN voice; Whisper transcribes it; then speak
+        that text in the SENDER's cloned voice and send it (record -> text -> AI-voice forge)."""
+        if not self._require_active():
+            return
+        icpt = self._selected()
+        if not icpt or not self.chan:
+            return
+        if icpt.recovered_audio is None:
+            messagebox.showwarning("Recover the voice first",
+                                   "Cryptanalyse (autokey) or Factor RSA-256 (full) on this message "
+                                   "first, so I have the sender's voice to clone.")
+            return
+        self.toggle_recording(self.recorder, self.rec_forge_btn, "\U0001f3a4 Record & forge",
+                              on_wav=self._transcribe_then_forge)
+
+    def _transcribe_then_forge(self, wav):
+        self.set_status("Transcribing your recording with Whisper ...")
+        self.log("Transcribing the recording with Whisper ...", "step")
+        self.background(stt.transcribe, wav, done=self._forge_transcribed, busy=[self.rec_forge_btn])
+
+    def _forge_transcribed(self, text):
+        text = (text or "").strip()
+        if not text:
+            messagebox.showinfo("Record & forge", "Whisper recognised no speech - try again.")
+            return
+        icpt = self._selected()
+        if not icpt or not self.chan or icpt.recovered_audio is None:
+            return
+        self.text_entry.delete(0, tk.END)
+        self.text_entry.insert(0, text)
+        self.log(f"Transcribed: '{text}'  -  forging it in the sender's voice ...", "step")
+        self.chan.receiver_ip = self.recv_ip.get().strip()
+        vi = int(self.voice_var.get()) - 1
+        self.background(self.chan.forge_ai_voice, icpt.index, text, vi,
+                        done=lambda path: messagebox.showinfo("Record & forge",
+                            f"Spoke your sentence as '{icpt.header.get('from')}' and sent it.\n"
+                            f"Saved: {path}"))
 
     def forge_full(self):
         if not self._require_active():

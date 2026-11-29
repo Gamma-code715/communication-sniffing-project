@@ -74,6 +74,56 @@ class TestBroadcastScenarios(unittest.TestCase):
         finally:
             bob.stop()
 
+    def test_21_arp_captured_payload_injects_as_intercept(self):
+        # The ARP-spoof sniffer feeds each captured UDP datagram into listener.inject();
+        # it must reassemble and surface as an intercept exactly like a sniffed broadcast
+        # chunk would. (The live poison/sniff needs npcap + hardware and isn't unit-tested.)
+        import uuid
+        import net
+        port = free_udp_port()
+        mitm = mc.MitmChannel(port=port, data_root=self.tmp, log=quiet, broadcast_addr="255.255.255.255")
+        try:
+            header = {"type": "voice", "mode": "autokey", "from": "Alice", "to": "Bob"}
+            blob = net.frame_bytes(header, [b"cipher"])
+            chunks = [blob[i:i + net.BC_CHUNK] for i in range(0, len(blob), net.BC_CHUNK)] or [b""]
+            mid = uuid.uuid4().bytes
+            for i, c in enumerate(chunks):                # as the ARP sniffer would deliver them
+                mitm.listener.inject(net.pack_chunk(mid, len(chunks), i, c), ("10.210.19.28", port))
+            self.assertTrue(mitm.intercepts)
+            self.assertEqual(mitm.intercepts[-1].header["from"], "Alice")
+            self.assertEqual(mitm.intercepts[-1].src, "10.210.19.28")   # real sender IP preserved
+        finally:
+            mitm.stop()
+
+    def test_22_arp_sweep_fails_gracefully_without_npcap(self):
+        # The ARP host-sweep needs npcap + admin; when it can't run, arp_sweep() must return
+        # [] (so the GUI says "type the IP") instead of throwing. (The live sweep itself needs
+        # real NICs and isn't unit-tested.)
+        import arp_spoof
+        mitm = mc.MitmChannel(port=free_udp_port(), data_root=self.tmp, log=quiet,
+                              broadcast_addr="255.255.255.255")
+        orig = arp_spoof.sweep_hosts
+        arp_spoof.sweep_hosts = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no npcap"))
+        try:
+            self.assertEqual(mitm.arp_sweep(), [])
+        finally:
+            arp_spoof.sweep_hosts = orig
+            mitm.stop()
+
+    def test_23_arp_table_parse_picks_dynamic_hosts(self):
+        # The host sweep reads live devices from `arp -a`: keep dynamic entries, drop static
+        # (broadcast/multicast) and the MITM's own IP, de-dup, sort.
+        import arp_spoof
+        out = ("  Internet Address      Physical Address      Type\n"
+               "  10.210.19.185         72-7e-f8-f3-3b-bb     dynamic\n"
+               "  10.210.19.200         38-d5-7a-5e-60-83     dynamic\n"
+               "  10.210.19.166         aa-bb-cc-dd-ee-ff     dynamic\n"   # my own -> excluded
+               "  224.0.0.22            01-00-5e-00-00-16     static\n"
+               "  255.255.255.255       ff-ff-ff-ff-ff-ff     static\n")
+        self.assertEqual(arp_spoof._dynamic_entries(out, {"10.210.19.166"}),
+                         [("10.210.19.185", "72-7e-f8-f3-3b-bb"),
+                          ("10.210.19.200", "38-d5-7a-5e-60-83")])
+
     # --- passive sniffing + cryptanalysis -----------------------------------
     def test_2_mitm_sniffs_and_cracks_autokey(self):
         port = free_udp_port()

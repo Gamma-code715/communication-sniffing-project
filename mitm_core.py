@@ -95,10 +95,37 @@ class MitmChannel:
         self.listener = net.BroadcastListener(
             port, self._on_frame, on_error=lambda exc: self.log(f"Channel error: {exc}", "warn"),
             addr="", on_chunk=self._on_chunk)
+        self._arp = None                     # ArpSpoofer, for a hotspot that drops broadcast
 
     @property
     def port(self) -> int:
         return self.listener.port
+
+    def start_arp_spoof(self, sender_ip: str, receiver_ip: str) -> None:
+        """Intercept on a switched network that drops broadcast: poison the sender's and
+        receiver's ARP so their traffic flows through us, and feed the captured voice into
+        the same intercept pipeline the broadcast sniffer uses. Needs npcap + admin."""
+        import arp_spoof
+        self.stop_arp_spoof()
+        self._arp = arp_spoof.ArpSpoofer(sender_ip, receiver_ip, self.listener.port,
+                                         on_payload=self.listener.inject, log=self.log)
+        self._arp.start()
+        self.receiver_ip = receiver_ip       # so forge/tamper also unicast there
+
+    def stop_arp_spoof(self) -> None:
+        if self._arp is not None:
+            self._arp.stop()
+            self._arp = None
+
+    def arp_sweep(self) -> list:
+        """Live-host ARP sweep so the user can pick the sender/receiver to spoof. Returns
+        [(ip, mac)], or [] if scapy/npcap/admin is missing (logged with a hint)."""
+        import arp_spoof
+        try:
+            return arp_spoof.sweep_hosts()
+        except Exception as exc:
+            self.log(f"ARP sweep failed ({exc}); needs npcap + admin, or type the sender IP.", "warn")
+            return []
 
     def start(self) -> None:
         self.listener.start()
@@ -106,6 +133,7 @@ class MitmChannel:
                  f"(my IPs: {', '.join(net.all_ipv4())})", "ok")
 
     def stop(self) -> None:
+        self.stop_arp_spoof()
         self.listener.stop()
 
     def set_block(self, enabled: bool) -> None:

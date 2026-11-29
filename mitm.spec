@@ -12,8 +12,12 @@ datas, binaries, hiddenimports = [], [], []
 # load (ko_speech_tools carries data files; num2words carries locale data). Spacy is
 # deliberately NOT here: voice_mimic splits sentences itself and calls XTTS with
 # split_sentences=False, so XTTS never takes its Spacy path.
+# "scapy" is here for the ARP-spoof interception (arp_spoof.py). It still needs the
+# npcap driver installed on the MITM at runtime; scapy alone cannot send/sniff L2.
+# "whisper" (+ tiktoken) is the speech-to-text for Record & forge; it reuses torch and
+# downloads its ~75 MB model on first use, like XTTS.
 for pkg in ("torch", "torchaudio", "torchcodec", "TTS", "trainer",
-            "ko_speech_tools", "num2words", "tokenizers"):
+            "ko_speech_tools", "num2words", "tokenizers", "scapy", "whisper", "tiktoken"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b

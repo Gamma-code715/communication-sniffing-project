@@ -140,6 +140,27 @@ class TestAutokey(unittest.TestCase):
         b, _ = audio_io.wav_to_array(tone)
         self.assertTrue((a == b).any())                         # only SECTIONS changed, not the whole clip
 
+    def test_19_stt_resamples_to_16k_float_and_returns_text(self):
+        # Record & forge: the recorded WAV is resampled to mono 16 kHz float32 for Whisper,
+        # and the recognised text is returned stripped. (Whisper itself is stubbed; the real
+        # model needs a download and isn't unit-tested.)
+        import numpy as np
+        import stt
+        got = {}
+
+        class _FakeWhisper:
+            def transcribe(self, audio, **kw):
+                got["dtype"], got["size"] = audio.dtype, audio.size
+                return {"text": "  hello world  "}
+
+        stt._model = _FakeWhisper()
+        try:
+            self.assertEqual(stt.transcribe(audio_io.make_tone(seconds=1.0, rate=44100)), "hello world")
+            self.assertEqual(got["dtype"], np.float32)
+            self.assertGreater(got["size"], 0)
+        finally:
+            stt._model = None
+
 
 class TestStaleV1Data(unittest.TestCase):
     """v1 (RSA-2048) and v2 (RSA-256) share ~/.cs401_voice. A leftover 2048-bit

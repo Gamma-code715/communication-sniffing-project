@@ -129,6 +129,41 @@ Two network capabilities beyond passive sniffing:
 
 ---
 
+## 2b. ARP-spoofing interception — when the hotspot drops broadcast (`arp_spoof.py`)
+
+Passive broadcast sniffing (section 2) only works where the network floods broadcast to
+every client. Many phone hotspots and campus APs **forward unicast but drop broadcast**, so
+the sender's voice reaches the receiver (via the unicast fallback) but **never reaches the
+MITM** — it is not a broadcast target. `arp_spoof.py` instead puts the MITM *in the path*: a
+transparent man-in-the-middle at layer 2. The sender and receiver are unchanged and unaware.
+
+- **Scan for the two IPs** — `sweep_hosts` lists live hosts as `(ip, mac)` so the user picks
+  the sender and receiver. It uses a **unicast ICMP ping-sweep of the /24 (96-thread pool),
+  then parses the OS ARP table (`arp -a`)** — *not* scapy's `arping`. A 254-wide ARP
+  *broadcast* burst is dropped/rate-limited by exactly the APs this targets (the same reason
+  broadcast fails); unicast ping is forwarded and populates the ARP table. So the scan needs
+  no npcap/admin, and `_dynamic_entries` keeps only dynamic rows, minus the MITM's own IPs.
+- **Poison** — `ArpSpoofer._poison_loop` resolves both MACs (`getmacbyip`) and every 1.5 s
+  sends forged ARP *replies*: to the sender *"the receiver's IP is at my MAC,"* to the
+  receiver *"the sender's IP is at my MAC."* Their ARP caches now point at the MITM, so the
+  AP delivers their mutual unicast to the MITM's NIC.
+- **Capture + relay** — an `AsyncSniffer` with BPF `ether dst <my-mac> and ip and
+  (sender<->receiver)` catches the redirected frames. `_forward` (a) copies the UDP-7000
+  payload into the existing intercept pipeline via `BroadcastListener.inject` — reusing the
+  reassembly, cryptanalysis, RSA-break and forge/tamper code unchanged — and (b) rewrites the
+  Ethernet destination to the real MAC and re-sends, so **all** traffic (including the TCP key
+  exchange) still reaches the far side and both victims stay connected. Forwarding uses **one
+  reused L2 socket** (`conf.L2socket`), not a fresh `sendp` per packet: fast enough to relay a
+  60 s (~700-packet) burst without loss, where a per-packet socket dropped packets and a long
+  message never reassembled.
+- **Restore** — `stop()` re-asserts the correct IP→MAC mappings so the network heals.
+
+Needs **npcap** installed and the MITM run **as administrator** (raw L2 send/sniff), and it is
+still defeated by a managed switch/AP with Dynamic ARP Inspection. Broadcast sniffing stays
+the default; ARP-spoofing is the fallback for broadcast-dropping networks.
+
+---
+
 ## 3. How encryption is done (full mode) — `cl.seal`, `crypto_layers.py:211-246`
 
 Three sequential layers plus a signature:
@@ -312,6 +347,20 @@ the audio — but the signature is the MITM's, so it never matches the sender's 
   over the altered parts **and** marks it `TAMPERED`, so the tampering is both *heard* and
   *caught*. (The earlier version flipped ciphertext bytes, which arrived as undecryptable
   static; re-sealing makes the tamper playable so the demo is concrete.)
+
+---
+
+## 7c. Record → text → voice forge — `stt.py` (OpenAI Whisper)
+
+Instead of *typing* the fake sentence, the attacker can **speak it** and have it re-voiced
+as the sender. The MITM records from its microphone (`audio_io.Recorder`); `stt.transcribe`
+resamples the take to mono 16 kHz float32 and runs **OpenAI Whisper** (`base` model, offline
+after a ~75 MB first-run download, reusing the bundled torch) to get text; that text is fed
+straight into the existing `forge_ai_voice` path (section 7), so it is spoken in the sender's
+cloned voice and sent. The GUI's **Record & forge** button chains record → transcribe →
+forge and also shows the transcription. The cloned voice sample is the `recovered_audio` from
+either an autokey crack (section 5) or an RSA break (section 6b), so it works in both modes.
+Whisper is imported lazily, so the rest of the MITM runs without it.
 
 ---
 

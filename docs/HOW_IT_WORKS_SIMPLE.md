@@ -173,13 +173,47 @@ tangled up with the letterhead Eve already knows.)
 ## How Eve forges a voice (the voice clone)
 
 Once Eve has cracked a weak-mode message, she has a sample of the real person's voice.
-She feeds that sample to an AI voice-cloning model, **types a brand-new sentence**, and
+She feeds that sample to an AI voice-cloning model, gives it **a brand-new sentence**, and
 the model speaks *that sentence in the victim's voice*. She then shouts it to the room as
 if it were from Alice. Because weak mode has no wax seal, Bob has no way to know it isn't
 really her.
 
+She can supply that sentence two ways. She can **type** it — or she can just **speak it in
+her own voice and let the computer write it down** (an automatic transcriber turns her
+recording into text), and then that text is spoken back in the *victim's* voice. So Eve
+talks naturally into her microphone, and out comes the victim saying her words. Typing and
+speaking end at the same place; speaking is just hands-free.
+
 (If the AI model isn't installed, she falls back to a plain computer voice nudged toward
 the victim's pitch — a weaker imitation, but the attack still runs.)
+
+---
+
+## When the room won't carry Eve's shout — she becomes the middleman
+
+Everything above assumes Eve *hears* Alice's message — the project's picture is a room where
+every shout reaches everyone. On a plain home network that's true. But some networks (many
+phone hotspots, campus Wi-Fi) are built like a room full of **soundproof booths**: Alice's
+note to Bob is carried **only to Bob**, and Eve — in her own booth — never hears it. The
+"everyone hears everything" shout is quietly dropped before it reaches her.
+
+Eve has a trick for that, and it's a classic real-world attack. On a local network each
+device finds another by asking out loud *"who is Bob? tell me your address,"* and whoever
+answers is believed — there is **no check** that the answer is honest. So Eve lies to both
+sides at once:
+
+- she tells **Alice**: *"I am Bob,"*
+- she tells **Bob**: *"I am Alice."*
+
+Now Alice's notes meant for Bob are physically handed to **Eve** (and Bob's too). Eve sits
+**in the middle of the wire**: she **copies every note** — so she can crack, forge or tamper
+exactly as before — and then **passes it straight on to the real Bob**, so the conversation
+looks perfectly normal to both of them. Neither knows Eve is there. (This is called *ARP
+spoofing*; to set it up, Eve first scans the network to learn Alice's and Bob's addresses.)
+
+The lesson is unchanged: **secrecy of the path buys nothing.** Whether Eve overhears a shout
+or quietly reroutes a private note through herself, the strong mode's seal still catches any
+change or forgery, and the weak mode still has no defense.
 
 ---
 

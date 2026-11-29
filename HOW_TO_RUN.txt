@@ -1,0 +1,78 @@
+CS401 - Secure Voice Messaging  (ARP-spoofing MITM build)
+Standalone Windows build - no Python needed
+===========================================================
+
+This build is the same as the normal one, PLUS the MITM can intercept on networks
+that DROP broadcast (many phone hotspots, campus Wi-Fi) by ARP-spoofing - putting
+itself in the path between sender and receiver. The sender and receiver are
+UNCHANGED: use the normal CS401-Sender.exe / CS401-Receiver.exe with this MITM.
+
+
+WHAT IS HERE
+------------
+  CS401-MITM\           The interceptor  (run on the attacker laptop)
+      -> run CS401-MITM\CS401-MITM.exe  AS ADMINISTRATOR
+  CS401-MITM.zip        Zipped MITM, for copying to the attacker laptop
+
+  (Sender and Receiver come from the normal build - they do not change.)
+
+
+ON THE ATTACKER (MITM) LAPTOP - ONE-TIME SETUP
+----------------------------------------------
+  1. Install npcap:  https://npcap.com  (default options are fine).
+     npcap is the packet driver the ARP-spoofing needs. It is NOT inside the .exe.
+  2. Open the firewall: right-click ALLOW_FIREWALL.bat -> "Run as administrator".
+     (Do this on the sender and receiver laptops too, as in the normal build.)
+
+
+HOW TO RUN THE MITM
+-------------------
+  Right-click CS401-MITM.exe -> "Run as administrator".
+  (Admin is required - ARP-spoofing and the host scan send raw packets.)
+
+  If the network DOES carry broadcast (a home router):
+     - Just press "Start sniffing". The MITM hears every message automatically,
+       exactly like the normal build. Nothing else needed.
+
+  If the network DROPS broadcast (phone hotspot, campus Wi-Fi):
+     1. Press "Start sniffing".
+     2. Press "ARP-scan hosts". It lists the live devices on the network.
+     3. Pick the SENDER's IP from the dropdown, and put the RECEIVER's IP in the
+        "Receiver IP" box (or press "Scan for receiver" to find it by name).
+     4. Press "Start ARP-spoof". The sender<->receiver traffic now flows THROUGH
+        the MITM: it intercepts every message and forwards it on, so the receiver
+        still gets it and neither side notices. Press "Stop" to undo cleanly.
+
+  Once a message is intercepted (either way), the attacks are the same as before:
+     - Autokey: "Cryptanalyse" recovers the keyword and the sender's voice.
+     - Full:    "Factor RSA-256 & decrypt" breaks the 256-bit key and decrypts.
+     - Then: forge / tamper / jam, and "Record & forge" (below).
+
+
+RECORD & FORGE  (speak a sentence -> it is said in the sender's voice)
+---------------------------------------------------------------------
+  After recovering a message's voice (Cryptanalyse for autokey, or Factor RSA-256
+  for full), in Active mode:
+     1. Select the intercepted message.
+     2. Press "Record & forge" and speak your sentence; press it again to stop.
+     3. Whisper transcribes your recording to text, that text is spoken in the
+        SENDER's cloned voice, and it is sent to the receiver.
+  The first transcription downloads a ~75 MB Whisper model (needs internet once;
+  offline after that), like the ~1.8 GB voice-clone model.
+
+
+IF THE ARP-SPOOF INTERCEPT SHOWS NOTHING
+----------------------------------------
+  - Make sure the MITM was started AS ADMINISTRATOR and npcap is installed.
+  - Make sure all three laptops are on the SAME subnet (IPs share the first three
+    numbers) - "ARP-scan hosts" should list the sender and receiver.
+  - A managed/enterprise AP with "Dynamic ARP Inspection" blocks ARP-spoofing;
+    there is no software fix for that - use a home Wi-Fi router instead.
+
+
+FIRST-TIME NOTES
+----------------
+  * Windows SmartScreen may warn (the .exe is unsigned): "More info" -> "Run anyway".
+  * App data (keys, cracked files, recordings) lives under C:\Users\<you>\.cs401_voice .
+
+  Academic use only - for the Computer Security course project.
