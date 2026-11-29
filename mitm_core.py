@@ -108,7 +108,8 @@ class MitmChannel:
         import arp_spoof
         self.stop_arp_spoof()
         self._arp = arp_spoof.ArpSpoofer(sender_ip, receiver_ip, self.listener.port,
-                                         on_payload=self.listener.inject, log=self.log)
+                                         on_payload=self.listener.inject, log=self.log,
+                                         is_blocking=lambda: self.block_enabled)
         self._arp.start()
         self.receiver_ip = receiver_ip       # so forge/tamper also unicast there
 

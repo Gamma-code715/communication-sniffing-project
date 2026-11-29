@@ -16,6 +16,7 @@ the route). It can:
 from __future__ import annotations
 
 import argparse
+import sys
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -29,6 +30,21 @@ from gui_common import (BORDER, CONSOLE_BG, INK, MITM_ACCENT, TkApp, labeled_ent
 from mitm_core import MitmChannel
 
 
+# A windowed PyInstaller build (console=False) sets sys.stdout/stderr to None; the whisper
+# and XTTS model downloads show a tqdm progress bar that writes to stderr and would crash
+# with "'NoneType' object has no attribute 'write'". Give them a harmless sink.
+if sys.stdout is None or sys.stderr is None:
+    class _NullIO:
+        def write(self, *_a):
+            return 0
+
+        def flush(self):
+            pass
+
+    sys.stdout = sys.stdout or _NullIO()
+    sys.stderr = sys.stderr or _NullIO()
+
+
 class MitmApp(TkApp):
     def __init__(self, root, port: int):
         super().__init__(root, "[MITM] Interceptor — Secure Voice", MITM_ACCENT)
@@ -39,6 +55,15 @@ class MitmApp(TkApp):
         self.build_header("Interceptor", "Step 1: press Start sniffing.", "offline", code="INTERCEPT")
         self._build(port)
         self.finish_window()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _on_close(self):
+        if self.chan:          # stop sniffing/spoofing so the victims' ARP tables are restored
+            try:
+                self.chan.stop()
+            except Exception:
+                pass
+        self.root.destroy()
 
     # =============================================================== layout
     def _build(self, port):

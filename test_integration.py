@@ -124,6 +124,76 @@ class TestBroadcastScenarios(unittest.TestCase):
                          [("10.210.19.185", "72-7e-f8-f3-3b-bb"),
                           ("10.210.19.200", "38-d5-7a-5e-60-83")])
 
+    def test_25_mac_from_arp_table_reads_os_cache_not_broadcast(self):
+        # On a hotspot that drops client-to-client broadcast, scapy's getmacbyip returns None
+        # even though the OS ARP table already holds the MAC. The spoofer must read that table
+        # and hand scapy a colon-lowercase MAC; absent IP -> None (so getmacbyip still runs).
+        import arp_spoof
+        out = ("  Internet Address      Physical Address      Type\n"
+               "  10.210.19.68          38-d5-7a-5e-60-83     dynamic\n")
+        self.assertEqual(arp_spoof._mac_from_arp_output("10.210.19.68", out), "38:d5:7a:5e:60:83")
+        self.assertIsNone(arp_spoof._mac_from_arp_output("10.210.19.99", out))
+
+    def test_26_arp_relay_jam_drops_voice_but_still_captures(self):
+        # With ARP-spoof the receiver's only copy is the MITM's relay, so jamming = NOT forwarding
+        # the victim's voice. While blocking: the voice frame must NOT be relayed (receiver gets
+        # nothing) but MUST still be captured (the MITM reads it). Non-voice is always relayed so
+        # the link stays up; with blocking off the voice is relayed normally.
+        import queue
+        import arp_spoof
+        from scapy.all import Ether, IP, UDP, Raw
+        blocking = {"on": False}
+        sent, captured = [], queue.Queue()
+        sp = arp_spoof.ArpSpoofer("10.0.0.5", "10.0.0.9", 7000, on_payload=None,
+                                  is_blocking=lambda: blocking["on"])
+        sp._my_mac, sp._sender_mac, sp._receiver_mac = "aa", "11", "22"
+        sp._l2 = type("L2", (), {"send": lambda _s, p: sent.append(bytes(p))})()
+        sp._iq = captured
+
+        def mkvoice():
+            p = (Ether(src="33", dst="aa") / IP(src="10.0.0.5", dst="10.0.0.9") /
+                 UDP(sport=50000, dport=7000) / Raw(load=b"CS4V" + bytes(30)))
+            return Ether(bytes(p))
+        def mkother():
+            p = (Ether(src="33", dst="aa") / IP(src="10.0.0.5", dst="10.0.0.9") /
+                 UDP(sport=50000, dport=9999) / Raw(load=b"hello"))
+            return Ether(bytes(p))
+
+        sp._relay_one(mkvoice())                 # blocking off: relay + capture
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(captured.qsize(), 1)
+        blocking["on"] = True
+        sp._relay_one(mkvoice())                 # blocking on: NO relay, but still captured
+        self.assertEqual(len(sent), 1)           # unchanged -> voice dropped from the relay
+        self.assertEqual(captured.qsize(), 2)    # still captured for the MITM
+        sp._relay_one(mkother())                 # non-voice always relayed, even while blocking
+        self.assertEqual(len(sent), 2)
+
+    def test_24_sendto_retries_on_full_buffer_instead_of_dropping(self):
+        # A long message (~700 chunks) overflows the UDP send buffer on slow Wi-Fi; the sender
+        # must RETRY (backpressure), not swallow the OSError and drop the chunk - that silent
+        # drop was why a 60 s message never arrived. Bounded, so a dead socket can't hang it.
+        import net
+
+        class Flaky:
+            def __init__(self, fail_n):
+                self.fail_n, self.calls, self.ok = fail_n, 0, False
+
+            def sendto(self, pkt, addr):
+                self.calls += 1
+                if self.calls <= self.fail_n:
+                    raise OSError(10055, "no buffer space")
+                self.ok = True
+
+        s = Flaky(5)
+        net._sendto_retry(s, b"x", "127.0.0.1", 7000)
+        self.assertTrue(s.ok)                 # delivered, not dropped
+        self.assertEqual(s.calls, 6)          # retried past the 5 failures
+        dead = Flaky(10 ** 9)
+        net._sendto_retry(dead, b"x", "127.0.0.1", 7000, tries=4)
+        self.assertFalse(dead.ok)             # bounded give-up, no hang
+        self.assertEqual(dead.calls, 4)
+
     # --- passive sniffing + cryptanalysis -----------------------------------
     def test_2_mitm_sniffs_and_cracks_autokey(self):
         port = free_udp_port()

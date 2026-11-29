@@ -73,12 +73,14 @@ def recv_frame(sock):
     return header, [_recv_exact(sock, s) for s in sizes]
 
 
-def request(host: str, port: int, header: dict, parts=(), timeout: float = 120.0):
+def request(host: str, port: int, header: dict, parts=(), timeout: float = 120.0,
+            connect_timeout: float | None = None):
     """Open a connection, send one frame, return the single reply frame.
-    One timeout covers the connect AND the reply: a short connect timeout broke key
-    exchange on a lossy phone hotspot, where the TCP handshake needs several seconds of
-    SYN retransmits to get through. The subnet scan passes its own small timeout."""
-    with socket.create_connection((host, int(port)), timeout=timeout) as s:
+    `connect_timeout` bounds the TCP connect alone, so an unreachable peer fails in about
+    that long instead of after the full `timeout`; `timeout` then bounds the reply, which
+    may be slow (a human clicking Yes). The subnet scan passes its own small timeout."""
+    with socket.create_connection((host, int(port)), timeout=connect_timeout or timeout) as s:
+        s.settimeout(timeout)
         send_frame(s, header, parts)
         return recv_frame(s)
 
@@ -145,7 +147,7 @@ def _bcast_socket(src_ip: str):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     try:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
     except OSError:
         pass
     if src_ip:
@@ -154,6 +156,21 @@ def _bcast_socket(src_ip: str):
         except OSError:
             pass
     return s
+
+
+def _sendto_retry(sock, pkt: bytes, dst: str, port: int, tries: int = 20) -> None:
+    """Send one datagram, retrying on a full send buffer instead of dropping it. A fast
+    burst (a 60 s voice message is ~700 chunks) overflows the UDP send buffer on a slow link
+    like Wi-Fi; the old code swallowed that OSError and silently lost the chunk, so a long
+    message never reassembled. Retrying is backpressure - it paces the send to the link."""
+    for _ in range(tries):
+        try:
+            sock.sendto(pkt, (dst, int(port)))
+            return
+        except OSError as exc:
+            if exc.errno not in (10035, 10055) and getattr(exc, "winerror", None) not in (10035, 10055):
+                return             # WSAEWOULDBLOCK / WSAENOBUFS = full buffer (retry); else give up
+            time.sleep(0.002)      # buffer full: let it drain, then retry
 
 
 def broadcast_frame(header: dict, parts=(), port: int = BROADCAST_PORT,
@@ -173,20 +190,19 @@ def broadcast_frame(header: dict, parts=(), port: int = BROADCAST_PORT,
     chunks = [blob[i:i + chunk_size] for i in range(0, len(blob), chunk_size)] or [b""]
     socks = [(_bcast_socket(src), dst) for src, dst in _bcast_targets(addr)]
     uni = socket.socket(socket.AF_INET, socket.SOCK_DGRAM) if unicast else None
+    if uni is not None:
+        try:
+            uni.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)   # absorb the burst
+        except OSError:
+            pass
     try:
         for i, c in enumerate(chunks):
             pkt = pack_chunk(mid, len(chunks), i, c)
             for s, dst in socks:
-                try:
-                    s.sendto(pkt, (dst, int(port)))
-                except OSError:
-                    pass
+                _sendto_retry(s, pkt, dst, port)
             for ip in unicast:
                 for _ in range(2):          # send the direct copy twice: cheap loss protection
-                    try:
-                        uni.sendto(pkt, (ip, int(port)))
-                    except OSError:
-                        pass
+                    _sendto_retry(uni, pkt, ip, port)
             # Pace once per burst, not per chunk. A sub-millisecond per-chunk sleep
             # is rounded up to the OS timer tick (~15 ms on Windows), which turned a
             # 1-minute (~4000-chunk) message into a ~60 s send - and the receiver's

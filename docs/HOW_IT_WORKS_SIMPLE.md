@@ -39,8 +39,11 @@ ID and puts them back in order. (See `diagram_frame_and_jam.svg` for a picture o
 A one-minute recording would be thousands of slips — too many for a busy Wi-Fi to carry
 without dropping some, and a few dropped slips mean Bob can never finish the parcel. So
 Alice first shrinks the recording to **telephone quality** (still perfectly clear speech,
-just not music-grade), which cuts it to about a fifth of the slips. She also shouts each
-slip **straight at Bob** as well as to the whole room, because some networks quietly ignore
+just not music-grade), which cuts it to about a fifth of the slips. And when she is shouting
+so fast that the room can't take the next slip for a moment, she **waits a breath and shouts
+that same slip again** instead of letting it fall on the floor — otherwise one dropped slip
+on a slow network would ruin the whole minute-long parcel. She also shouts each slip
+**straight at Bob** as well as to the whole room, because some networks quietly ignore
 "to the whole room" shouts — this way the message still reaches Bob, while the room copy
 keeps Eve able to listen.
 

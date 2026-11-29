@@ -7,19 +7,24 @@ offline after that. It reuses the torch the MITM already bundles.
 """
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 
 import audio_io
 
 MODEL_NAME = "base"
 _model = None
+_load_lock = threading.Lock()
 
 
 def _load():
     global _model
-    if _model is None:
-        import whisper
-        _model = whisper.load_model(MODEL_NAME)
+    if _model is None:                       # double-checked lock: load the model at most once
+        with _load_lock:
+            if _model is None:
+                import whisper
+                _model = whisper.load_model(MODEL_NAME)
     return _model
 
 

@@ -23,13 +23,19 @@ Two network transports (`net.py`):
 
 - **TCP, port 5001** (`DEFAULT_PEER_PORT`) — point-to-point `FrameServer`. Used
   **once**, for the RSA public-key exchange in full mode. This is the *trusted channel*.
+  `request` takes a separate `connect_timeout` that bounds the TCP connect alone
+  (`net.py:77-82`); key exchange passes `connect_timeout=30` with a generous `timeout=90`
+  (`peer_core.py:195`), so an **unreachable** receiver fails in ~30 s instead of hanging the
+  full 90 s, while a slow-but-reachable handshake still gets the long read window.
 - **UDP broadcast, port 7000** (`BROADCAST_PORT`) — the shared **voice channel**.
   The sender broadcasts to `255.255.255.255:7000`; the receiver **and** the MITM
   receive it just by listening.
 
-The central design choice: the voice channel is a **broadcast medium**, so the MITM
-is never a routing hop. It is a passive listener, exactly like sniffing radio — no
-ARP spoofing, no man-in-the-route.
+The central design choice: the voice channel is a **broadcast medium**, so on a
+broadcast-forwarding network the MITM is never a routing hop — it is a passive listener,
+exactly like sniffing radio. Where the network drops broadcast, it falls back to an
+**active** man-in-the-middle by ARP spoofing (section 2b); the sender and receiver are
+unchanged in both cases.
 
 ---
 
@@ -57,7 +63,7 @@ half-received messages after 20 s — but **refreshes that 20 s timer on each ne
 ## Delivering long messages over a hostile hotspot
 
 The project description calls for **up to one-minute** voice messages, and getting those
-across a university/phone-hotspot Wi-Fi took three fixes, because such networks **drop
+across a university/phone-hotspot Wi-Fi took four fixes, because such networks **drop
 broadcast and rate-limit client-to-client floods**:
 
 1. **Unicast fallback** (`broadcast_frame`'s `unicast=` list, `net.py:156-193`;
@@ -75,18 +81,27 @@ broadcast and rate-limit client-to-client floods**:
    `sleep` rounds **up** to the OS timer tick (~15 ms on Windows), which alone stretched a
    long send to ~60 s and tripped the receiver's 20 s reassembly timeout. Pacing is now
    one short pause per 64-chunk (~90 KB) burst instead, independent of timer granularity.
+4. **Retry on a full send buffer** (`_sendto_retry`, `net.py:161-174`, called at `202, 205`;
+   sockets get a 4 MB `SO_SNDBUF`, `net.py:150, 195`). A ~690-datagram burst can briefly
+   overrun the OS send buffer on a slow Wi-Fi, and `sendto` then raises `WSAEWOULDBLOCK`
+   (10035) or `WSAENOBUFS` (10055). The old code swallowed that error silently and **dropped
+   the chunk**, so a long message lost pieces and never reassembled. `_sendto_retry` instead
+   waits 2 ms and retries (up to 20 times) for exactly those two "buffer busy" codes, and
+   gives up at once on any other error so a dead target cannot stall the send. This was the
+   actual cause of the 60 s message failing to arrive.
 
-### Receiver and MITM on one laptop (co-located)
+### Wildcard bind — why the MITM must not bind its LAN IP
 
-When the receiver and the MITM run on the **same** machine, both bind UDP 7000, and
-Windows hands an incoming **unicast** to only one of the two sockets. On a broadcast-
-dropping hotspot the sender's unicast fallback is the only copy that arrives, so the
-receiver can get nothing. The MITM binds its socket to the laptop's **LAN IP**
-(`mitm_core.py:95-99`), which deterministically wins that unicast, then **repeats each
-captured chunk to `127.0.0.1`** (`_relay_to_local_receiver`, `mitm_core.py:118-128`) so
-the wildcard-bound receiver reassembles it too. When jamming (*Block delivery*) is on the
-MITM does **not** relay, so the jam genuinely denies the receiver. On the loopback test
-channel the relay is off, so nothing duplicates.
+A UDP socket bound to a **specific unicast IP** does **not** receive limited broadcast
+(`255.255.255.255`) on Windows — only a socket bound to the wildcard address `""` does. So
+both the receiver's and the MITM's `BroadcastListener` bind `addr=""` with `SO_REUSEADDR`
+(`net.py:256, 267, 273`; MITM at `mitm_core.py:95-97`). An earlier build bound the MITM to
+the laptop's LAN IP to win co-located unicasts and then relayed each chunk to `127.0.0.1`
+for a same-machine receiver; that bind silently **blocked the broadcast copy**, so the MITM
+saw nothing on a normal network. The LAN-IP bind and the loopback relay were removed. With
+the wildcard bind, `SO_REUSEADDR` lets a co-located receiver and MITM **both** receive each
+broadcast directly, and on a broadcast-dropping hotspot the MITM gets the traffic through
+ARP spoofing (section 2b) instead.
 
 ---
 
@@ -143,20 +158,44 @@ transparent man-in-the-middle at layer 2. The sender and receiver are unchanged 
   *broadcast* burst is dropped/rate-limited by exactly the APs this targets (the same reason
   broadcast fails); unicast ping is forwarded and populates the ARP table. So the scan needs
   no npcap/admin, and `_dynamic_entries` keeps only dynamic rows, minus the MITM's own IPs.
-- **Poison** — `ArpSpoofer._poison_loop` resolves both MACs (`getmacbyip`) and every 1.5 s
+- **Resolve the two MACs** — `start()` reads each victim's MAC from the **OS ARP table**
+  (`_mac_from_arp_table`: ping once to populate it, then `arp -a <ip>`), and only falls back
+  to scapy's `getmacbyip` if the table has no entry. This matters because `getmacbyip` sends
+  an ARP *who-has* **broadcast**, which the broadcast-dropping hotspot swallows — so it
+  returns `None` for both clients even though the unicast ping already put their MACs in the
+  OS table (the gateway still resolves, because the AP answers for itself). Reading the table
+  the ping fills sidesteps that, exactly as `sweep_hosts` does for the scan.
+- **Poison** — `ArpSpoofer._poison_loop` every 1.5 s
   sends forged ARP *replies*: to the sender *"the receiver's IP is at my MAC,"* to the
   receiver *"the sender's IP is at my MAC."* Their ARP caches now point at the MITM, so the
   AP delivers their mutual unicast to the MITM's NIC.
-- **Capture + relay** — an `AsyncSniffer` with BPF `ether dst <my-mac> and ip and
-  (sender<->receiver)` catches the redirected frames. `_forward` (a) copies the UDP-7000
-  payload into the existing intercept pipeline via `BroadcastListener.inject` — reusing the
-  reassembly, cryptanalysis, RSA-break and forge/tamper code unchanged — and (b) rewrites the
-  Ethernet destination to the real MAC and re-sends, so **all** traffic (including the TCP key
-  exchange) still reaches the far side and both victims stay connected. Forwarding uses **one
-  reused L2 socket** (`conf.L2socket`), not a fresh `sendp` per packet: fast enough to relay a
-  60 s (~700-packet) burst without loss, where a per-packet socket dropped packets and a long
-  message never reassembled.
+- **Capture + relay (3-stage pipeline)** — an `AsyncSniffer` with BPF `ether dst <my-mac> and
+  ip and (sender<->receiver)` catches the redirected frames. The work is split across three
+  threads so scapy's **single capture thread does almost nothing** and never stalls:
+  1. `_forward` (capture thread) only re-addresses the frame — rewrites the Ethernet source/dest
+     to the real MACs — and drops it on a forward `queue.Queue`.
+  2. `_forward_loop` (worker) does the slow part: the scapy rebuild + send over **one reused L2
+     socket** (`conf.L2socket`, not a fresh `sendp` per packet), so **all** traffic (including
+     the TCP key exchange) reaches the far side and both victims stay connected; it then copies
+     any UDP-`<port>` payload onto a second queue.
+  3. `_intercept_loop` (worker) drains that into `BroadcastListener.inject`, reusing the
+     reassembly, cryptanalysis, RSA-break and forge/tamper code unchanged.
+
+  This split is load-bearing, and measured: with the rebuild+send done **inline** in the capture
+  thread it cost ~900 µs/packet (~1,100 pps), so a 60 s voice burst (~690 chunks, each unicast
+  **twice** = ~1,370 frames arriving in under a second) overran npcap's capture buffer and the
+  thread **dropped chunks mid-stream** — and on a broadcast-dropping hotspot the relay is the
+  receiver's **only** copy, so each dropped frame is a lost chunk and the message never
+  reassembled (shorter messages fit under the buffer, which is why only long ones failed). Moving
+  the send and the reassembly onto workers cuts the capture thread to ~270 µs/packet (~3,700 pps,
+  3.3× headroom), so it keeps draining npcap through the burst. If a queue ever fills, the
+  **intercept** copy is dropped, never the relay — the victims' delivery is never sacrificed to
+  the attacker's capture.
 - **Restore** — `stop()` re-asserts the correct IP→MAC mappings so the network heals.
+  Closing the MITM window runs this too: the GUI binds `WM_DELETE_WINDOW` to `_on_close`
+  (`mitm.py:58-62`), which calls `chan.stop()` before destroying the window, so quitting
+  mid-attack un-poisons both victims instead of leaving their ARP caches pointing at a MAC
+  that has gone away.
 
 Needs **npcap** installed and the MITM run **as administrator** (raw L2 send/sniff), and it is
 still defeated by a managed switch/AP with Dynamic ARP Inspection. Broadcast sniffing stays
@@ -366,8 +405,10 @@ Whisper is imported lazily, so the rest of the MITM runs without it.
 
 ## 8. How the connection jamming is done
 
-The MITM **cannot drop a broadcast packet** — there is no hop to intercept. So instead
-of blocking, it **poisons reassembly**:
+Jamming works two different ways depending on how the MITM is positioned.
+
+**Broadcast sniffing (not in the path).** The MITM **cannot drop a broadcast packet** — there
+is no hop to intercept. So instead of blocking, it **poisons reassembly**:
 
 - `net.flood_garbage` (`net.py:132-149`) broadcasts many random chunks that **reuse the
   victim's `msg_id` and chunk count**, each prefixed with `JAM_TAG`. The receiver's
@@ -383,6 +424,17 @@ of blocking, it **poisons reassembly**:
 - Self-protection: the MITM registers `mid`s it broadcast itself in `_own_mids`
   **before sending** (`_broadcast_own`, `243-249`), so its own forgeries are never
   jammed by its own flood.
+
+**ARP-spoofing (in the path).** When ARP-spoof is active the receiver's **only** copy is the
+MITM's relay, so jamming is simply **not forwarding** the voice. `ArpSpoofer._relay_one` checks
+`is_blocking()` (wired to `MitmCore.block_enabled`): while blocking, a voice frame is **dropped
+from the relay** (the receiver gets nothing — cleaner and more complete than flooding, which the
+broadcast-dropping hotspot would discard anyway) but is **still handed to the intercept worker**,
+so the MITM reads the message and shows the same `BLOCKED` intercept. Non-voice frames (the TCP
+key exchange, everything else) are always relayed, so the link stays up; and the MITM's own
+forgeries never traverse the relay (the BPF only matches `sender<->receiver`), so they are
+unaffected. The broadcast `flood_garbage` still fires from `_on_chunk`, but it is harmless here —
+it is dropped by the very network that forced ARP-spoof in the first place.
 
 ---
 
