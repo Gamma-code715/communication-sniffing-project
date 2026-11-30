@@ -27,6 +27,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Callable, Optional
 
 from Crypto.PublicKey import RSA
 from Crypto.Util.number import inverse
@@ -82,7 +83,7 @@ class MitmChannel:
         self._captured: set[bytes] = set()   # jammed ids already shown as an intercept
         self._capture: dict[bytes, dict] = {}   # real chunks of a message being jammed
         self._own_mids: set[bytes] = set()   # ids the MITM broadcast itself (never jam those)
-        self._on_send_progress = None        # UI meter for the MITM's own sends (forge/tamper/replay)
+        self._on_send_progress: Optional[Callable[[int, int], None]] = None   # UI send meter
         # Bind the sniffer to the wildcard address (""), NOT this laptop's specific LAN
         # IP. On Windows a socket bound to a specific unicast IP does not receive limited
         # broadcast (255.255.255.255), and broadcast is the ONLY copy a separate-device
