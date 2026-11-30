@@ -107,6 +107,10 @@ class ReceiverApp(TkApp):
         self.autoplay = tk.BooleanVar(value=True)
         ttk.Checkbutton(bf, text="Play verified messages automatically", variable=self.autoplay)\
             .pack(side="right")
+        progf = ttk.Frame(body, style="Card.TFrame")       # pack-only host (body itself uses grid)
+        progf.grid(row=3, column=0, sticky="ew")
+        self.recv_prog = self.make_progress(progf)
+        self._recv_mid = None
 
         # ---- Log
         wrap, body = self.section(main, "Decryption log")
@@ -127,6 +131,7 @@ class ReceiverApp(TkApp):
                                  on_contacts=lambda: self.post(self._refresh_contacts),
                                  approve_contact=self._approve_sender)
             self.node.start()
+            self.node.channel.on_progress = self._recv_progress   # show incoming-message reassembly
         except OSError as exc:
             self.node = None
             messagebox.showerror("Cannot listen", f"Port {port} is not available:\n{exc}")
@@ -147,6 +152,21 @@ class ReceiverApp(TkApp):
             w.config(state=tk.DISABLED)
         self.forget_btn.config(state=tk.NORMAL)
         self._refresh_contacts()
+
+    def _recv_progress(self, mid, received, total):
+        """Called from the listener thread as a message reassembles; show a receive meter.
+        Short messages only fire once (at completion), so they never flash a bar."""
+        self.post(self._recv_progress_ui, mid, received, total)
+
+    def _recv_progress_ui(self, mid, received, total):
+        if received >= total:
+            self._recv_mid = None
+            self.prog_end(self.recv_prog)
+            return
+        if self._recv_mid != mid:
+            self._recv_mid = mid
+            self._prog_begin(self.recv_prog, total)
+        self._prog_step(self.recv_prog, received, total, f"Receiving {received} / {total} packets ...")
 
     def _set_keyword(self):
         if self.node:

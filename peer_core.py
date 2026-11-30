@@ -207,7 +207,7 @@ class PeerNode:
         return name, fp
 
     # ------------------------------------------------------------------ sending
-    def broadcast_voice_full(self, contact: str, audio: bytes):
+    def broadcast_voice_full(self, contact: str, audio: bytes, on_progress=None):
         """FULL mode: DES+AES+RSA-256+signature, then broadcast on the channel."""
         contact = safe_name(contact)
         c = self.contacts.get(contact)
@@ -221,14 +221,16 @@ class PeerNode:
         header = {"type": "voice", "mode": "full", **meta, "digest": sealed.digest_hex}
         unicast = [c["ip"]] if c.get("ip") else []        # also send straight to the pinned receiver
         mid, n, size = net.broadcast_frame(header, [sealed.enc_keys, sealed.ciphertext, sealed.signature],
-                                           port=self.channel.port, addr=self.broadcast_addr, unicast=unicast)
+                                           port=self.channel.port, addr=self.broadcast_addr, unicast=unicast,
+                                           on_progress=on_progress)
         extra = f" + unicast to {c['ip']}" if unicast else ""
         self.log(f"Broadcast {size:,} B in {n} packets on UDP {self.channel.port} "
                  f"to {self.broadcast_addr}{extra} (broadcast for the MITM; unicast so it "
                  f"arrives even if the network blocks broadcast)", "step")
         return sealed
 
-    def broadcast_voice_autokey(self, to_name: str, audio: bytes, keyword: bytes, dest_ip: str = ""):
+    def broadcast_voice_autokey(self, to_name: str, audio: bytes, keyword: bytes, dest_ip: str = "",
+                                on_progress=None):
         """AUTOKEY mode: one weak cipher, no keys, no signature."""
         if not keyword:
             raise RuntimeError("type a shared keyword first")
@@ -245,7 +247,8 @@ class PeerNode:
         target = dest_ip or (c["ip"] if c and c.get("ip") else "")
         unicast = [target] if target else []
         mid, n, size = net.broadcast_frame(header, [ciphertext],
-                                           port=self.channel.port, addr=self.broadcast_addr, unicast=unicast)
+                                           port=self.channel.port, addr=self.broadcast_addr, unicast=unicast,
+                                           on_progress=on_progress)
         extra = f" + unicast to {target}" if target else ""
         self.log(f"Broadcast {size:,} B in {n} packets{extra} - the MITM can crack this by "
                  f"cryptanalysis of the WAV header", "warn")

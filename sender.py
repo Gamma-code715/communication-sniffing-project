@@ -134,6 +134,7 @@ class SenderApp(TkApp):
             .pack(fill="x", pady=(px(self.root, 6), 0))
         self.banner = self.make_banner(body, "The verdict shows on the RECEIVER's screen.")
         self.banner.pack(fill="x", pady=(px(self.root, 10), 0))
+        self.send_prog = self.make_progress(body)
 
         # ---- Log (full width, bottom)
         wrap, body = self.section(main, "Encryption log")
@@ -150,6 +151,7 @@ class SenderApp(TkApp):
         self.auto_box.pack_forget()
         (self.full_box if full else self.auto_box).pack(fill="x")
         self._update_hint()
+        self.relayout()           # re-measure the scroll host so the switched panel shows at once
 
     def _update_hint(self):
         if not self.node:
@@ -266,13 +268,18 @@ class SenderApp(TkApp):
         if not self.audio:
             messagebox.showwarning("No message", "Record or load a voice message first.")
             return
+        prog = lambda sent, total: self.prog_step(self.send_prog, sent, total,
+                                                  f"Broadcasting {sent} / {total} packets")
+        end = lambda: self.prog_end(self.send_prog)
         if self.mode_var.get() == "full":
             if not self.contact_var.get():
                 messagebox.showwarning("No receiver", "Exchange keys with the receiver first.")
                 return
             self.banner.config(text="Encrypting and broadcasting (full mode)...", bg=self.accent)
-            self.background(self.node.broadcast_voice_full, self.contact_var.get(), self.audio,
-                            done=lambda sealed: self._sent("full", sealed.ciphertext), busy=[self.send_btn])
+            self.prog_begin(self.send_prog, 1, "Encrypting (full mode) ...")
+            self.background(self.node.broadcast_voice_full, self.contact_var.get(), self.audio, prog,
+                            done=lambda sealed: self._sent("full", sealed.ciphertext),
+                            busy=[self.send_btn], on_finally=end)
         else:
             raw = self.keyword_entry.get().strip()
             if not (raw.isdigit() and 1 <= len(raw) <= 32):
@@ -281,9 +288,11 @@ class SenderApp(TkApp):
                 return
             keyword = raw.encode()
             self.banner.config(text="Encrypting and broadcasting (autokey)...", bg=self.accent)
+            self.prog_begin(self.send_prog, 1, "Encrypting (autokey) ...")
             self.background(self.node.broadcast_voice_autokey, self.to_entry.get(), self.audio, keyword,
-                            self.auto_ip.get().strip(),
-                            done=lambda ct: self._sent("autokey", ct), busy=[self.send_btn])
+                            self.auto_ip.get().strip(), prog,
+                            done=lambda ct: self._sent("autokey", ct),
+                            busy=[self.send_btn], on_finally=end)
 
     def _sent(self, mode, ciphertext=None):
         self.last_ciphertext = ciphertext

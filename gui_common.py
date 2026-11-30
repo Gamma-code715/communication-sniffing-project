@@ -132,6 +132,8 @@ def apply_theme(root, accent: str) -> None:
     s.configure("TScrollbar", troughcolor=BG, background=BTN, bordercolor=BG, arrowcolor=MUTED,
                 lightcolor=BG, darkcolor=BG, relief="flat")
     s.map("TScrollbar", background=[("active", BTN_HOVER)], arrowcolor=[("active", INK)])
+    s.configure("Horizontal.TProgressbar", troughcolor=CONSOLE_BG, background=accent,
+                bordercolor=BORDER, lightcolor=accent, darkcolor=accent, thickness=px(root, 10))
 
 
 class TkApp:
@@ -249,7 +251,18 @@ class TkApp:
 
         canvas.bind_all("<MouseWheel>", _wheel)
         self._scroll_canvas, self._scroll_inner = canvas, inner
+        self._scroll_layout = _layout        # so relayout() can re-run it after content changes
         return inner
+
+    def relayout(self) -> None:
+        """Recompute the scroll viewport after content is shown/hidden (e.g. the sender's
+        full/autokey panels, or a progress bar appearing). Without this, a frame packed into
+        the canvas-embedded host is not re-measured until the window is resized - which is why
+        switching mode used to need a minimize/maximize to appear."""
+        if getattr(self, "_scroll_inner", None) is None:
+            return
+        self.root.update_idletasks()
+        getattr(self, "_scroll_layout", lambda: None)()
 
     def finish_window(self) -> None:
         """Size the window to its content, but never larger than the screen. With a
@@ -344,7 +357,7 @@ class TkApp:
         on_wav(wav)
 
     # --------------------------------------------------- background work
-    def background(self, fn, *args, done=None, busy=()) -> None:
+    def background(self, fn, *args, done=None, busy=(), on_finally=None) -> None:
         for w in busy:
             w.config(state=tk.DISABLED)
 
@@ -360,8 +373,62 @@ class TkApp:
             finally:
                 for w in busy:
                     self.post(w.config, {"state": tk.NORMAL})
+                if on_finally:
+                    self.post(on_finally)        # always runs: good for hiding a progress bar
 
         threading.Thread(target=worker, daemon=True).start()
+
+    # ------------------------------------------------------- progress bar
+    def make_progress(self, parent):
+        """A progress row (bar + caption), hidden until shown. Drive it with prog_begin /
+        prog_step / prog_end - all post to the UI thread, so a worker can call them. Returns an
+        opaque handle. Used for message send/receive and the MITM's AI-model load."""
+        holder = ttk.Frame(parent, style="Card.TFrame")
+        bar = ttk.Progressbar(holder, mode="determinate", maximum=100)
+        bar.pack(fill="x")
+        cap = ttk.Label(holder, text="", style="Helper.TLabel")
+        cap.pack(anchor="w", pady=(px(self.root, 3), 0))
+        return {"holder": holder, "bar": bar, "cap": cap, "shown": False}
+
+    def prog_begin(self, h, total=None, text: str = "") -> None:
+        """total=None -> an indeterminate 'working' bar (e.g. loading a model); a number ->
+        a determinate bar counting up to it."""
+        self.post(self._prog_begin, h, total, text)
+
+    def _prog_begin(self, h, total, text=""):
+        if not h["shown"]:
+            h["holder"].pack(fill="x", pady=(px(self.root, 10), 0))
+            h["shown"] = True
+            self.relayout()
+        if total is None:
+            h["bar"].config(mode="determinate", maximum=100, value=0)
+            h["bar"].config(mode="indeterminate")
+            h["bar"].start(12)
+        else:
+            h["bar"].stop()
+            h["bar"].config(mode="determinate", maximum=max(int(total), 1), value=0)
+        h["cap"].config(text=text)
+
+    def prog_step(self, h, done: int, total: int, text: str | None = None) -> None:
+        self.post(self._prog_step, h, done, total, text)
+
+    def _prog_step(self, h, done, total, text):
+        if str(h["bar"].cget("mode")) == "determinate":
+            h["bar"].config(maximum=max(int(total), 1), value=done)
+        h["cap"].config(text=text if text is not None else f"{done} / {total} packets")
+
+    def prog_end(self, h) -> None:
+        self.post(self._prog_end, h)
+
+    def _prog_end(self, h):
+        try:
+            h["bar"].stop()
+        except Exception:
+            pass
+        if h["shown"]:
+            h["holder"].pack_forget()
+            h["shown"] = False
+            self.relayout()
 
 
 def show_histogram_window(root, title: str, series) -> None:

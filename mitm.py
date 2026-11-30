@@ -148,6 +148,9 @@ class MitmApp(TkApp):
             "Autokey: Cryptanalyse first to recover the keyword and voice. Full mode: "
             "Factor RSA-256 & decrypt first - forge and tamper re-use that recovered audio."))
         self.forge_label.grid(row=8, column=0, sticky="w", pady=(px(self.root, 6), 0))
+        progf = ttk.Frame(body, style="Card.TFrame")       # pack-only host (body uses grid)
+        progf.grid(row=9, column=0, sticky="ew")
+        self.mitm_prog = self.make_progress(progf)
 
         # ---- Intercepted traffic (right)
         wrap, body = self.section(main, "Intercepted messages")
@@ -290,6 +293,7 @@ class MitmApp(TkApp):
             self.chan = MitmChannel(port, log=self.log,
                                     on_intercept=lambda i: self.post(self._add_row, i))
             self.chan.start()
+            self.chan._on_send_progress = self._mitm_send_progress   # meter the MITM's own sends
         except OSError as exc:
             self.chan = None
             messagebox.showerror("Cannot listen", f"Port {port} is not available:\n{exc}")
@@ -427,6 +431,23 @@ class MitmApp(TkApp):
             return False
         return True
 
+    # ---------------------------------------------------- MITM progress bar
+    def _mitm_begin_work(self, text):
+        """Indeterminate 'working' bar: loading the AI model / synthesising / sealing."""
+        self.prog_begin(self.mitm_prog, None, text)
+
+    def _mitm_end_work(self):
+        self.prog_end(self.mitm_prog)
+
+    def _mitm_send_progress(self, sent, total):
+        self.post(self._mitm_send_ui, sent, total)
+
+    def _mitm_send_ui(self, sent, total):
+        # the broadcast phase started: turn the indeterminate bar into a determinate send meter
+        if str(self.mitm_prog["bar"].cget("mode")) != "determinate":
+            self._prog_begin(self.mitm_prog, total)
+        self._prog_step(self.mitm_prog, sent, total, f"Sending {sent} / {total} packets")
+
     def forge_ai(self):
         if not self._require_active():
             return
@@ -443,10 +464,12 @@ class MitmApp(TkApp):
             return
         self.chan.receiver_ip = self.recv_ip.get().strip()    # unicast the forgery there too
         vi = int(self.voice_var.get()) - 1
+        self._mitm_begin_work("Synthesising the voice in the sender's clone (loading AI model) ...")
         self.background(self.chan.forge_ai_voice, icpt.index, text, vi,
                         done=lambda path: messagebox.showinfo(
                             "Forged", f"Broadcast a fake voice message as "
-                                      f"'{icpt.header.get('from')}'.\nSaved: {path}"))
+                                      f"'{icpt.header.get('from')}'.\nSaved: {path}"),
+                        on_finally=self._mitm_end_work)
 
     def record_forge(self):
         """Record a sentence in the attacker's OWN voice; Whisper transcribes it; then speak
@@ -467,7 +490,9 @@ class MitmApp(TkApp):
     def _transcribe_then_forge(self, wav):
         self.set_status("Transcribing your recording with Whisper ...")
         self.log("Transcribing the recording with Whisper ...", "step")
-        self.background(stt.transcribe, wav, done=self._forge_transcribed, busy=[self.rec_forge_btn])
+        self._mitm_begin_work("Transcribing with Whisper (loading model on first run) ...")
+        self.background(stt.transcribe, wav, done=self._forge_transcribed, busy=[self.rec_forge_btn],
+                        on_finally=self._mitm_end_work)
 
     def _forge_transcribed(self, text):
         text = (text or "").strip()
@@ -482,10 +507,12 @@ class MitmApp(TkApp):
         self.log(f"Transcribed: '{text}'  -  forging it in the sender's voice ...", "step")
         self.chan.receiver_ip = self.recv_ip.get().strip()
         vi = int(self.voice_var.get()) - 1
+        self._mitm_begin_work("Synthesising the voice in the sender's clone ...")
         self.background(self.chan.forge_ai_voice, icpt.index, text, vi,
                         done=lambda path: messagebox.showinfo("Record & forge",
                             f"Spoke your sentence as '{icpt.header.get('from')}' and sent it.\n"
-                            f"Saved: {path}"))
+                            f"Saved: {path}"),
+                        on_finally=self._mitm_end_work)
 
     def forge_full(self):
         if not self._require_active():
@@ -503,11 +530,13 @@ class MitmApp(TkApp):
                                                   "its public key for a full-mode forgery.")
             return
         self.chan.receiver_ip = ip
+        self._mitm_begin_work("Sealing and sending the full-mode forgery ...")
         self.background(self.chan.forge_full, icpt.index,
                         done=lambda _r: messagebox.showinfo(
                             "Forged (full)", "Re-sent the RSA-broken audio as the sender. The "
                             "receiver can play the real voice, but the MITM's signature does not "
-                            "match the sender's key, so it is flagged TAMPERED."))
+                            "match the sender's key, so it is flagged TAMPERED."),
+                        on_finally=self._mitm_end_work)
 
     def replay(self):
         if not self._require_active():
@@ -515,9 +544,12 @@ class MitmApp(TkApp):
         icpt = self._selected()
         if icpt and self.chan:
             self.chan.receiver_ip = self.recv_ip.get().strip()   # unicast the replay there too
-            self.chan.replay(icpt.index)
-            messagebox.showinfo("Replay", "Re-broadcast the captured message unchanged. "
-                                          "A receiver that saw it before flags REPLAY.")
+            self._mitm_begin_work("Re-broadcasting the captured message ...")
+            self.background(self.chan.replay, icpt.index,
+                            done=lambda _r: messagebox.showinfo(
+                                "Replay", "Re-broadcast the captured message unchanged. "
+                                          "A receiver that saw it before flags REPLAY."),
+                            on_finally=self._mitm_end_work)
 
     def tamper(self):
         if not self._require_active():
@@ -540,17 +572,16 @@ class MitmApp(TkApp):
                                                   "its public key to re-seal the tampered audio.")
             return
         self.chan.receiver_ip = ip
-        try:
-            n = self.chan.tamper_full(icpt.index)
-        except Exception as exc:
-            messagebox.showerror("Tamper", str(exc))
-            return
-        messagebox.showinfo("Tampered & resent", (
-            f"Replaced {n} section(s) of the real audio with a bleep and re-sent it as "
-            f"'{icpt.header.get('from')}'.\n\nThe receiver CAN play it - they hear the sender's "
-            f"voice with bleeps over the altered parts - but the MITM signed with its own key, so "
-            f"the signature check fails and the message is flagged TAMPERED.\n\n"
-            f"Tip: turn on 'Block delivery' first so the receiver gets only this tampered copy."))
+        self._mitm_begin_work("Bleeping the audio, re-sealing and sending ...")
+        self.background(self.chan.tamper_full, icpt.index,
+                        done=lambda n: messagebox.showinfo("Tampered & resent", (
+                            f"Replaced {n} section(s) of the real audio with a bleep and re-sent it as "
+                            f"'{icpt.header.get('from')}'.\n\nThe receiver CAN play it - they hear the "
+                            f"sender's voice with bleeps over the altered parts - but the MITM signed "
+                            f"with its own key, so the signature check fails and the message is flagged "
+                            f"TAMPERED.\n\nTip: turn on 'Block delivery' first so the receiver gets only "
+                            f"this tampered copy.")),
+                        on_finally=self._mitm_end_work)
 
 
 def main():

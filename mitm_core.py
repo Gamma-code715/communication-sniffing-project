@@ -82,6 +82,7 @@ class MitmChannel:
         self._captured: set[bytes] = set()   # jammed ids already shown as an intercept
         self._capture: dict[bytes, dict] = {}   # real chunks of a message being jammed
         self._own_mids: set[bytes] = set()   # ids the MITM broadcast itself (never jam those)
+        self._on_send_progress = None        # UI meter for the MITM's own sends (forge/tamper/replay)
         # Bind the sniffer to the wildcard address (""), NOT this laptop's specific LAN
         # IP. On Windows a socket bound to a specific unicast IP does not receive limited
         # broadcast (255.255.255.255), and broadcast is the ONLY copy a separate-device
@@ -299,7 +300,7 @@ class MitmChannel:
         self._own_mids.add(mid)
         unicast = [self.receiver_ip] if self.receiver_ip else []
         return net.broadcast_frame(header, parts, port=self.port, addr=self.broadcast_addr,
-                                   mid=mid, unicast=unicast)
+                                   mid=mid, unicast=unicast, on_progress=self._on_send_progress)
 
     def _fetch_receiver_pubkey(self):
         """Fetch the receiver's public key over the TCP key-exchange port. Full-mode

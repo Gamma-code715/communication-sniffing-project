@@ -175,7 +175,8 @@ def _sendto_retry(sock, pkt: bytes, dst: str, port: int, tries: int = 20) -> Non
 
 def broadcast_frame(header: dict, parts=(), port: int = BROADCAST_PORT,
                     addr: str = "255.255.255.255", chunk_size: int = BC_CHUNK,
-                    gap: float = 0.001, mid: bytes | None = None, unicast=()):
+                    gap: float = 0.001, mid: bytes | None = None, unicast=(),
+                    on_progress=None):
     """Split one frame into datagrams and send them out every interface.
     Returns (msg_id, n_chunks, bytes). Pass `mid` to choose the datagram id up
     front (the MITM needs it before sending).
@@ -213,6 +214,11 @@ def broadcast_frame(header: dict, parts=(), port: int = BROADCAST_PORT,
             # and the MITM's sniff of that message fails; lower BC_BURST if that shows up.
             if gap and (i + 1) % BC_BURST == 0:
                 time.sleep(gap)
+            if on_progress and ((i + 1) % BC_BURST == 0 or i + 1 == len(chunks)):
+                try:
+                    on_progress(i + 1, len(chunks))      # UI only; never let it break the send
+                except Exception:
+                    pass
     finally:
         for s, _ in socks:
             s.close()
@@ -252,11 +258,12 @@ class BroadcastListener:
     if it returns True the chunk is dropped (used by the MITM to jam)."""
 
     def __init__(self, port: int = BROADCAST_PORT, handler=None, on_error=None, addr: str = "",
-                 on_chunk=None):
+                 on_chunk=None, on_progress=None):
         self.addr, self.port = addr, int(port)
         self.handler = handler or (lambda h, p, a: None)
         self.on_error = on_error or (lambda exc: None)
         self.on_chunk = on_chunk
+        self.on_progress = on_progress    # on_progress(mid, received, total): UI reassembly meter
         self._sock = None
         self._running = False
         self._partial: dict[bytes, dict] = {}
@@ -326,6 +333,11 @@ class BroadcastListener:
         if index not in slot["chunks"]:
             slot["t"] = time.time()      # refresh on real progress so a slow sender isn't reaped;
         slot["chunks"][index] = payload  # a repeated index (duplicate/jam) must not pin the slot open
+        if self.on_progress and (len(slot["chunks"]) % 32 == 0 or len(slot["chunks"]) == n):
+            try:
+                self.on_progress(mid, len(slot["chunks"]), n)   # UI only
+            except Exception:
+                pass
         if len(slot["chunks"]) == n:
             self._partial.pop(mid, None)
             blob = b"".join(slot["chunks"][i] for i in range(n))
