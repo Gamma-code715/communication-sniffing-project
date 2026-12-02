@@ -37,6 +37,12 @@ _yafu = os.path.join(os.path.dirname(os.path.abspath(SPEC)), "tools", "yafu-wind
 if os.path.isfile(_yafu):
     datas.append((_yafu, "tools"))
 
+# The bundled WPA wordlist for the Wi-Fi crack (wpa_crack.bundled_wordlist reads it beside the
+# module). rockyou, if the user drops it in ~/.cs401_voice/wordlists/, is loaded at runtime.
+_wordlist = os.path.join(os.path.dirname(os.path.abspath(SPEC)), "wordlists", "common.txt")
+if os.path.isfile(_wordlist):
+    datas.append((_wordlist, "wordlists"))
+
 # FFmpeg shared libs (torchcodec backend) -> bundle into an ffmpeg\ subfolder.
 _ffmpeg = os.path.join(os.path.expanduser("~"), ".cs401_voice", "ffmpeg", "bin")
 for _dll in glob.glob(os.path.join(_ffmpeg, "*.dll")):

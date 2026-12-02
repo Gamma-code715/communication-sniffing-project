@@ -17,13 +17,16 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 import analysis
 import audio_io
 import net
 import stt
+import wifi_access
+import wpa_crack
 from crypto_layers import DATA_HOME
 from gui_common import (BORDER, CONSOLE_BG, INK, MITM_ACCENT, TkApp, labeled_entry, px, read_port,
                         show_histogram_window)
@@ -52,6 +55,8 @@ class MitmApp(TkApp):
         self.iid_by_index = {}
         self.recorder = audio_io.Recorder()      # for Record & forge (record -> text -> voice)
         self.attack_mode = tk.StringVar(value="passive")
+        self._wifi_hs: wpa_crack.Handshake | None = None    # last generated handshake (for export)
+        self.wifi_networks: dict[str, wifi_access.Network] = {}
         self.build_header("Interceptor", "Step 1: press Start sniffing.", "offline", code="INTERCEPT")
         self._build(port)
         self.finish_window()
@@ -72,11 +77,14 @@ class MitmApp(TkApp):
         main.pack(fill="both", expand=True)
         main.columnconfigure(0, weight=2, uniform="x")
         main.columnconfigure(1, weight=3, uniform="x")
-        main.rowconfigure(2, weight=1)
+        main.rowconfigure(3, weight=1)
+
+        # ---- Wi-Fi access (full width): scan, crack, connect - the MITM gets onto the hotspot first
+        self._build_wifi(main, gap)
 
         # ---- Voice channel (full width)
         wrap, body = self.section(main, "Voice channel")
-        wrap.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, gap))
+        wrap.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, gap))
         self.port_entry = labeled_entry(body, "Channel port", port, 6, 0, 0, on_enter=self.start)
         self.recv_ip = labeled_entry(body, "Receiver IP (for full forge)", "", 15, 0, 2)
         self.start_btn = ttk.Button(body, text="Start sniffing", style="Accent.TButton", command=self.start)
@@ -113,7 +121,7 @@ class MitmApp(TkApp):
 
         # ---- Active attack (left)
         wrap, body = self.section(main, "Tamper & forge")
-        wrap.grid(row=1, column=0, sticky="nsew", pady=(0, gap), padx=(0, gap))
+        wrap.grid(row=2, column=0, sticky="nsew", pady=(0, gap), padx=(0, gap))
         body.columnconfigure(0, weight=1)
         ttk.Label(body, text="Fake sentence to say in the sender's voice:").grid(row=0, column=0, sticky="w")
         self.text_entry = ttk.Entry(body, width=34)
@@ -154,7 +162,7 @@ class MitmApp(TkApp):
 
         # ---- Intercepted traffic (right)
         wrap, body = self.section(main, "Intercepted messages")
-        wrap.grid(row=1, column=1, sticky="nsew", pady=(0, gap))
+        wrap.grid(row=2, column=1, sticky="nsew", pady=(0, gap))
         body.columnconfigure(0, weight=1)
         cols = ("#", "time", "route", "size", "note")
         self.tree = ttk.Treeview(body, columns=cols, show="headings", height=5, selectmode="browse")
@@ -184,9 +192,163 @@ class MitmApp(TkApp):
 
         # ---- Attacker log (full width)
         wrap, body = self.section(main, "Attacker log")
-        wrap.grid(row=2, column=0, columnspan=2, sticky="nsew")
+        wrap.grid(row=3, column=0, columnspan=2, sticky="nsew")
         self.build_log(body, height=6).pack(fill="both", expand=True)
         self._apply_mode()
+
+    # =============================================================== Wi-Fi panel
+    def _build_wifi(self, main, gap):
+        """Step 0: the MITM is not pre-connected. Scan networks, pick the hotspot, crack its
+        passphrase offline, then connect - all before sniffing starts."""
+        p8, p12, p6 = px(self.root, 8), px(self.root, 12), px(self.root, 6)
+        wrap, body = self.section(main, "Wi-Fi access — scan, crack, connect")
+        wrap.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, gap))
+
+        self.wifi_scan_btn = ttk.Button(body, text="\U0001f50e Scan networks", command=self.scan_wifi)
+        self.wifi_scan_btn.grid(row=0, column=0, sticky="w")
+        ttk.Label(body, text="Target SSID").grid(row=0, column=1, sticky="e", padx=(p12, 4))
+        self.wifi_ssid = ttk.Combobox(body, width=22)                 # editable; filled by scan
+        self.wifi_ssid.grid(row=0, column=2, sticky="w")
+        self.wifi_ssid.bind("<<ComboboxSelected>>", lambda e: self._wifi_sig_for(self.wifi_ssid.get()))
+        self.wifi_sig = ttk.Label(body, style="Helper.TLabel", text="")
+        self.wifi_sig.grid(row=0, column=3, columnspan=2, sticky="w", padx=(p8, 0))
+
+        ttk.Label(body, text="Hotspot passphrase").grid(row=1, column=1, sticky="e", padx=(p12, 4),
+                                                        pady=(p8, 0))
+        self.wifi_pass = ttk.Entry(body, width=24, show="\u2022")
+        self.wifi_pass.grid(row=1, column=2, sticky="w", pady=(p8, 0))
+        self.wifi_crack_btn = ttk.Button(body, text="\U0001f4a5 Crack password", style="Danger.TButton",
+                                         command=self.crack_wifi)
+        self.wifi_crack_btn.grid(row=1, column=3, sticky="w", padx=(p8, 0), pady=(p8, 0))
+
+        ttk.Label(body, text="Recovered").grid(row=2, column=1, sticky="e", padx=(p12, 4), pady=(p6, 0))
+        self.wifi_found = ttk.Entry(body, width=24)
+        self.wifi_found.grid(row=2, column=2, sticky="w", pady=(p6, 0))
+        self.wifi_export_btn = ttk.Button(body, text="Export .hc22000", command=self.export_wifi_hc)
+        self.wifi_export_btn.grid(row=2, column=3, sticky="w", padx=(p8, 0), pady=(p6, 0))
+        self.wifi_connect_btn = ttk.Button(body, text="Connect", command=self.connect_wifi)
+        self.wifi_connect_btn.grid(row=2, column=4, sticky="w", padx=(p6, 0), pady=(p6, 0))
+
+        ttk.Label(body, style="Helper.TLabel", wraplength=px(self.root, 760), justify="left", text=(
+            "Windows can't capture a WPA2 handshake (that needs Linux + monitor mode), so Crack builds a "
+            "valid handshake from the Target SSID and the hotspot passphrase — your own hotspot — then "
+            "recovers it offline with the wordlist + mutation rules (rockyou at "
+            "~/.cs401_voice/wordlists/rockyou.txt if present, else a small built-in list). A weak or "
+            "guessable passphrase falls; a strong random one resists. Export .hc22000 saves the handshake "
+            "for a real GPU crack in hashcat.")
+            ).grid(row=3, column=0, columnspan=6, sticky="w", pady=(p8, 0))
+        progf = ttk.Frame(body, style="Card.TFrame")       # pack-only host (body uses grid)
+        progf.grid(row=4, column=0, columnspan=6, sticky="ew")
+        self.wifi_prog = self.make_progress(progf)
+
+    def _wifi_sig_for(self, ssid):
+        n = self.wifi_networks.get(ssid)
+        self.wifi_sig.config(text=(f"{n.auth or '?'}, signal {n.signal or '?'}" if n else ""))
+
+    def scan_wifi(self):
+        self.set_status("Scanning Wi-Fi networks ...")
+        self.background(wifi_access.scan, done=self._wifi_scan_done, busy=[self.wifi_scan_btn])
+
+    def _wifi_scan_done(self, nets):
+        self.set_status("Ready")
+        if not nets:
+            messagebox.showinfo("Scan networks", "No networks found. Make sure Wi-Fi is on. (Scanning "
+                                "uses Windows netsh and returns nothing off Windows.)")
+            return
+        self.wifi_networks = {n.ssid: n for n in nets if n.ssid}
+        self.wifi_ssid["values"] = list(self.wifi_networks)
+        if not self.wifi_ssid.get() and self.wifi_ssid["values"]:
+            self.wifi_ssid.set(self.wifi_ssid["values"][0])
+            self._wifi_sig_for(self.wifi_ssid.get())
+        self.log(f"Wi-Fi scan: {len(nets)} networks visible.", "info")
+        lines = "\n".join(f"  {n.ssid or '(hidden)'}  —  {n.auth or '?'}  —  {n.signal or '?'}"
+                          for n in nets)
+        messagebox.showinfo("Networks found", f"{len(nets)} networks. Pick the target SSID:\n\n{lines}")
+
+    def crack_wifi(self):
+        ssid, pw = self.wifi_ssid.get().strip(), self.wifi_pass.get()
+        if not ssid:
+            messagebox.showwarning("Pick a network", "Scan and choose the Target SSID first.")
+            return
+        if not pw:
+            messagebox.showwarning("Passphrase needed", "Enter your hotspot's passphrase so a demo "
+                                   "handshake can be built (Windows can't capture one off the air).")
+            return
+        self.wifi_found.delete(0, tk.END)
+        self.prog_begin(self.wifi_prog, None, "Building handshake and cracking ...")
+        self.set_status("Cracking the Wi-Fi passphrase ...")
+        self.log(f"Cracking '{ssid}' offline (wordlist + mutation rules) ...", "step")
+        self.background(self._do_crack, ssid, pw, done=self._wifi_crack_done,
+                        busy=[self.wifi_crack_btn],
+                        on_finally=lambda: self.prog_end(self.wifi_prog))
+
+    def _do_crack(self, ssid, passphrase):
+        hs = wpa_crack.generate_handshake(ssid, passphrase)
+        self._wifi_hs = hs
+        t0 = time.perf_counter()
+        found = wpa_crack.crack(
+            hs, progress=lambda n: self.prog_step(self.wifi_prog, n, n, f"tried {n:,} candidates ..."))
+        return {"ssid": ssid, "found": found, "seconds": time.perf_counter() - t0}
+
+    def _wifi_crack_done(self, res):
+        self.set_status("Ready")
+        if res["found"]:
+            self.wifi_found.delete(0, tk.END)
+            self.wifi_found.insert(0, res["found"])
+            self.log(f"CRACKED '{res['ssid']}' in {res['seconds']:.1f}s: password = {res['found']}", "bad")
+            messagebox.showinfo("Password recovered",
+                                f"Recovered the passphrase for '{res['ssid']}' in {res['seconds']:.1f}s:\n\n"
+                                f"    {res['found']}\n\nNow press Connect (or type it into Windows).")
+        else:
+            self.log(f"Crack exhausted the wordlist for '{res['ssid']}' ({res['seconds']:.1f}s) — not found.",
+                     "info")
+            messagebox.showinfo("Not found", "The passphrase wasn't in the wordlist + rules. A strong, "
+                                "random passphrase resists this attack — which is the point. Drop "
+                                "rockyou.txt in ~/.cs401_voice/wordlists/ for a far bigger list.")
+
+    def export_wifi_hc(self):
+        ssid, pw = self.wifi_ssid.get().strip(), self.wifi_pass.get()
+        hs = self._wifi_hs
+        if hs is None or hs.ssid != ssid:
+            if not (ssid and pw):
+                messagebox.showwarning("Need SSID + passphrase", "Enter the Target SSID and hotspot "
+                                       "passphrase (or Crack first) to build the handshake to export.")
+                return
+            hs = wpa_crack.generate_handshake(ssid, pw)
+            self._wifi_hs = hs
+        path = filedialog.asksaveasfilename(
+            defaultextension=".hc22000", initialfile=f"{ssid or 'handshake'}.hc22000",
+            filetypes=[("hashcat 22000", "*.hc22000"), ("All files", "*.*")])
+        if not path:
+            return
+        with open(path, "w", encoding="ascii") as f:
+            f.write(wpa_crack.export_hc22000(hs) + "\n")
+        self.log(f"Exported hashcat handshake: {path}", "info")
+        messagebox.showinfo("Exported", f"Wrote {path}\n\nCrack on GPU with:\n"
+                            f"    hashcat -m 22000 \"{path}\" wordlist.txt")
+
+    def connect_wifi(self):
+        ssid = self.wifi_ssid.get().strip()
+        pw = self.wifi_found.get().strip() or self.wifi_pass.get()
+        if not (ssid and pw):
+            messagebox.showwarning("Need SSID + password", "Enter the Target SSID and the recovered "
+                                   "password (or the passphrase) to connect.")
+            return
+        if not messagebox.askyesno("Connect to Wi-Fi", f"Connect this laptop to '{ssid}' using the "
+                                   f"recovered password?\n\nThis changes your Wi-Fi connection."):
+            return
+        self.set_status(f"Connecting to {ssid} ...")
+        self.background(wifi_access.connect, ssid, pw, done=self._wifi_connect_done,
+                        busy=[self.wifi_connect_btn])
+
+    def _wifi_connect_done(self, ok):
+        self.set_status("Ready")
+        if ok:
+            self.log("Connected to the hotspot.", "good")
+            messagebox.showinfo("Connected", "Joined the hotspot. You can now Start sniffing / ARP-spoof.")
+        else:
+            messagebox.showwarning("Not connected", "Could not confirm the connection. Check the "
+                                   "password, or connect manually via Windows Wi-Fi.")
 
     def _apply_mode(self):
         """Passive = observe + decrypt only. Active = also tamper/forge/replay."""

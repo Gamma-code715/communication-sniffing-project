@@ -30,10 +30,10 @@ concrete crypto consequence (periodic rekeying) detailed in §3.2.1.
 | Requirement | Current state | Change needed | Risk/effort |
 |---|---|---|---|
 | **Live streaming** (phone-call style) | Record-then-send message model | **Core rewrite** of audio, transport, crypto, GUIs | **High** |
-| **Remove autokey** | Autokey mode present | Delete it (net simplification) | Low |
-| **Wi-Fi: scan → crack → connect** | Assumes already on the network | Re-add cracker + scan + stronger cracking | Medium |
+| **Remove autokey** | ✅ Done — autokey deleted; forge runs off the RSA break | None | — |
+| **Wi-Fi: scan → crack → connect** | ✅ Done — `wifi_access.py` (netsh scan/connect) + `wpa_crack.py` (WPA2 cracker, rules, hc22000) + MITM panel | None | — |
 | **Jam toggle + forge-as-sender** | Jam exists; forge exists | Wire a clean on/off toggle that swaps real→forged | Low–Medium |
-| **Noise-robust STT** | Whisper `base` (noise-sensitive) | Bigger model + denoise/VAD, or replace | Low–Medium |
+| **Noise-robust STT** | ✅ Done — Whisper `small` + high-pass/denoise/normalize, faster-whisper backend | None | — |
 | **Voice mimic from the stream** | Zero-shot clone from recovered audio | Rolling reference from the live stream | Medium |
 | **yafu quadratic sieve breaks RSA** | ✅ Already implemented | None | — |
 | **AI voice mimic of the sender** | ✅ Already implemented (XTTS v2) | None (minor streaming tweak) | — |
@@ -220,16 +220,20 @@ replaces the session entirely.
 
 ## 5. Suggested build order (lowest risk first)
 
-1. **Remove autokey** (§3.1) — simplifies everything and unblocks streaming.
-2. **Noise-robust STT** (§3.5) — isolated, low risk.
-3. **Wi-Fi scan/crack/connect** (§3.3) — additive module + panel.
-4. **Jam toggle + forge** (§3.4) — mostly wiring existing pieces.
+1. ✅ **Remove autokey** (§3.1) — done; autokey deleted, the AI voice-forge now runs off the RSA break
+   and is flagged TAMPERED unless the Sender's key is factored.
+2. ✅ **Noise-robust STT** (§3.5) — done; Whisper `small` + high-pass/denoise/normalize front-end and a
+   faster-whisper backend (built-in VAD) with OpenAI Whisper fallback.
+3. ✅ **Wi-Fi scan/crack/connect** (§3.3) — done; `wifi_access.py` (netsh scan/connect) + `wpa_crack.py`
+   (WPA2 PMK/PTK/MIC cracker, mutation rules, sample-handshake generator, hashcat `.hc22000` export) +
+   a Wi-Fi panel in `mitm.py`. 13 new tests.
+4. **Jam toggle + forge** (§3.4) — mostly wiring existing pieces. **← next**
 5. **Voice mimic from the stream** (§3.6) — moderate, isolated to `voice_mimic.py`.
 6. **Live streaming** (§3.2) — the core rewrite, done last; the message-model features above are adapted
    to the frame stream as part of this step.
 
-> Items 1–5 are relatively self-contained and can land incrementally with the existing message model.
-> Item 6 is the pivot and should be scheduled with the most time and testing.
+> Items 1–3 are complete. Items 4–5 are relatively self-contained and can land incrementally with the
+> existing message model. Item 6 is the pivot and should be scheduled with the most time and testing.
 
 ---
 

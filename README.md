@@ -258,21 +258,53 @@ On the MITM, switch to **Active** mode, select any captured message and press
 
 The code also type-checks cleanly (Pyright / Pylance: 0 errors).
 
+## Wi-Fi access (MITM): scan → crack → connect
+
+The attacker is **not** assumed to be on the network already. The MITM window's
+top **Wi-Fi access** panel does the step-0 of a real attack, with Windows'
+built-in `netsh` (no extra driver):
+
+1. **Scan networks** — lists the visible SSIDs; pick the target hotspot.
+2. **Crack password** — recovers the WPA2 passphrase offline with a wordlist and
+   **mutation rules** (case / leet / digit-year-symbol suffixes, so `summer`
+   reaches `Summer2024!`). A weak or patterned passphrase falls in seconds; a
+   strong random one resists — which is the lesson.
+3. **Connect** — joins the hotspot with the recovered password (or type it into
+   Windows by hand), after which you can **Start sniffing** / ARP-spoof.
+
+**Why a *generated* handshake.** Cracking needs a WPA2 four-way handshake, and
+**Windows cannot capture one** (that needs Linux + monitor mode + a deauth). So
+the demo builds a *valid* handshake from your own hotspot's SSID + passphrase —
+exactly what the AP and client would exchange — and then cracks it, which shows
+the whole attack end to end without special hardware. **Export .hc22000** writes
+the handshake in hashcat's format so the identical crack can run on a GPU
+(`hashcat -m 22000 handshake.hc22000 wordlist.txt`).
+
+**Wordlist.** A small list ships in `wordlists/common.txt`. For a real run, drop
+**rockyou** at `%USERPROFILE%\.cs401_voice\wordlists\rockyou.txt` and it is used
+automatically (kept out of the repo and the packaged app for size). The crypto is
+standard-library only (`hashlib` PBKDF2 → PRF-512 → EAPOL MIC); no new dependency.
+
+> Academic use only — run the scan/crack/connect against **your own** hotspot.
+
 ## Files
 
 | File | Purpose |
 |---|---|
 | `crypto_layers.py` | DES / AES / RSA-256 (two-block key wrap) + signature |
-| `autokey.py` | the autokey cipher and its known-plaintext cryptanalysis |
 | `net.py` | TCP framing + the UDP **broadcast channel** |
 | `voice_mimic.py` | offline TTS + pitch shift (the AI voice forgery) |
+| `stt.py` | noise-robust speech-to-text for Record & forge (Whisper / faster-whisper) |
+| `wpa_crack.py` | WPA2-PSK offline cracker (PMK/PTK/MIC), rules, handshake generator, hashcat export |
+| `wifi_access.py` | Wi-Fi scan + connect via Windows `netsh` |
+| `wordlists/common.txt` | small bundled crack wordlist (rockyou used automatically if present) |
 | `audio_io.py` | recording, WAV handling, playback |
 | `analysis.py` | entropy, histogram, chi-square, hex dump, brute-force estimate |
-| `sender.py` / `receiver.py` | the two peer GUIs (mode selector, keyword, broadcast) |
-| `mitm.py` / `mitm_core.py` | the attacker GUI and logic (sniff, crack, forge) |
+| `sender.py` / `receiver.py` | the two peer GUIs (record, encrypt, broadcast) |
+| `mitm.py` / `mitm_core.py` | the attacker GUI and logic (Wi-Fi scan/crack, sniff, factor RSA, forge) |
 | `peer_core.py` | shared peer logic |
 | `gui_common.py` | shared window theme |
-| `test_crypto.py`, `test_integration.py` | the tests |
+| `test_crypto.py`, `test_integration.py`, `test_wifi.py` | the tests |
 
 ## Limitations to discuss in the report (academic use only)
 
@@ -281,8 +313,11 @@ The code also type-checks cleanly (Pyright / Pylance: 0 errors).
   report-friendly key carrier, like single DES. It cannot hold a standard
   signature, so the full-mode signature is a raw RSA signature over a truncated
   64-bit digest - also academic strength only.
-* **Autokey mode** has no authentication at all; that is the point of the
-  cryptanalysis and forgery demos.
+* **Wi-Fi password crack** is an offline dictionary attack on a WPA2 handshake.
+  Windows cannot capture a handshake (that needs Linux + monitor mode), so the
+  demo generates a valid handshake from your own hotspot's SSID + passphrase and
+  then recovers it with a wordlist + rules; a strong random passphrase resists.
+  Run it only against your own network.
 * The **AI voice** has two engines: a real zero-shot clone (Coqui XTTS v2) when
   installed, and a simple simulation (Windows TTS + a pitch shift) as the always
   -available fallback. The simulation is clearly not the sender; the clone is
