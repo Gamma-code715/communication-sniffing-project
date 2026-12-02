@@ -83,8 +83,8 @@ class TestBroadcastScenarios(unittest.TestCase):
         port = free_udp_port()
         mitm = mc.MitmChannel(port=port, data_root=self.tmp, log=quiet, broadcast_addr="255.255.255.255")
         try:
-            header = {"type": "voice", "mode": "autokey", "from": "Alice", "to": "Bob"}
-            blob = net.frame_bytes(header, [b"cipher"])
+            header = {"type": "voice", "mode": "full", "from": "Alice", "to": "Bob"}
+            blob = net.frame_bytes(header, [b"keys", b"cipher", b"sig"])
             chunks = [blob[i:i + net.BC_CHUNK] for i in range(0, len(blob), net.BC_CHUNK)] or [b""]
             mid = uuid.uuid4().bytes
             for i, c in enumerate(chunks):                # as the ARP sniffer would deliver them
@@ -194,23 +194,7 @@ class TestBroadcastScenarios(unittest.TestCase):
         self.assertFalse(dead.ok)             # bounded give-up, no hang
         self.assertEqual(dead.calls, 4)
 
-    # --- passive sniffing + cryptanalysis -----------------------------------
-    def test_2_mitm_sniffs_and_cracks_autokey(self):
-        port = free_udp_port()
-        mitm = mc.MitmChannel(port=port, data_root=self.tmp, log=quiet, broadcast_addr=LOOPBACK)
-        mitm.start()
-        try:
-            alice = self._peer("Alice", port)
-            alice.broadcast_voice_autokey("Bob", self.voice, self.keyword)
-            self.assertTrue(wait_until(lambda: mitm.intercepts))
-            icpt = mitm.intercepts[-1]
-            self.assertEqual(icpt.mode, "autokey")
-            mitm.cryptanalyse(icpt.index)
-            self.assertEqual(icpt.recovered_keyword, self.keyword)
-            self.assertEqual(icpt.recovered_audio, self.voice)   # the sender's real voice
-        finally:
-            mitm.stop()
-
+    # --- the MITM cannot read full mode without breaking RSA ----------------
     def test_3_mitm_cannot_crack_full_mode(self):
         port = free_udp_port()
         bob = self._peer("Bob", port, listen=True)
@@ -225,75 +209,9 @@ class TestBroadcastScenarios(unittest.TestCase):
             self.assertTrue(wait_until(lambda: mitm.intercepts))
             icpt = mitm.intercepts[-1]
             self.assertEqual(icpt.mode, "full")
-            self.assertIn("does not apply", mitm.cryptanalyse(icpt.index))
             self.assertIn("FAILED", mitm.try_rsa(icpt.index))
         finally:
             mitm.stop()
-
-    # --- autokey reception has no authenticity ------------------------------
-    def test_4_autokey_received_is_unverified(self):
-        port = free_udp_port()
-        bob = self._peer("Bob", port, listen=True)
-        bob.autokey_key = self.keyword
-        try:
-            alice = self._peer("Alice", port)
-            alice.broadcast_voice_autokey("Bob", self.voice, self.keyword)
-            self.assertTrue(wait_until(lambda: bob.inbox))
-            msg = bob.inbox[-1]
-            self.assertEqual(msg.status, pc.STATUS_UNVERIFIED)
-            self.assertEqual(msg.audio, self.voice)
-        finally:
-            bob.stop()
-
-    # --- the headline attack: AI-voice forgery is accepted ------------------
-    def test_5_ai_voice_forgery_accepted_in_autokey(self):
-        # Phase 1: the MITM sniffs an autokey message and cracks it.
-        port = free_udp_port()
-        mitm = mc.MitmChannel(port=port, data_root=self.tmp, log=quiet, broadcast_addr=LOOPBACK)
-        mitm.start()
-        alice = self._peer("Alice", port)
-        alice.broadcast_voice_autokey("Bob", self.voice, self.keyword)
-        self.assertTrue(wait_until(lambda: mitm.intercepts))
-        idx = mitm.intercepts[-1].index
-        mitm.cryptanalyse(idx)
-        mitm.stop()
-        time.sleep(0.2)
-
-        # Phase 2: the receiver listens; the MITM forges and broadcasts as Alice.
-        bob = self._peer("Bob", port, listen=True)
-        bob.autokey_key = self.keyword
-        try:
-            mitm.forge_ai_voice(idx, "Bob, please wire the money now.")
-            self.assertTrue(wait_until(lambda: bob.inbox))
-            msg = bob.inbox[-1]
-            self.assertEqual(msg.sender, "Alice")            # it claims to be Alice
-            self.assertEqual(msg.status, pc.STATUS_UNVERIFIED)  # and the receiver cannot tell
-            self.assertIsNotNone(msg.audio)                  # it plays the MITM's fake voice
-        finally:
-            bob.stop()
-
-    # --- replay is still caught ---------------------------------------------
-    def test_6_replay_detected_in_autokey(self):
-        import autokey
-        import net
-        port = free_udp_port()
-        bob = self._peer("Bob", port, listen=True)
-        bob.autokey_key = self.keyword
-        try:
-            alice = self._peer("Alice", port)
-            alice.broadcast_voice_autokey("Bob", self.voice, self.keyword)
-            self.assertTrue(wait_until(lambda: bob.inbox))
-            first = bob.inbox[-1]
-            self.assertEqual(first.status, pc.STATUS_UNVERIFIED)
-            # re-broadcast the exact same frame (same msg_id)
-            frame = {"type": "voice_autokey", "mode": "autokey", "from": "Alice",
-                     "to": "Bob", "msg_id": first.msg_id, "timestamp": "t"}
-            net.broadcast_frame(frame, [autokey.autokey_encrypt(self.keyword, self.voice)],
-                                port=port, addr=LOOPBACK)
-            self.assertTrue(wait_until(lambda: len(bob.inbox) >= 2))
-            self.assertEqual(bob.inbox[-1].status, pc.STATUS_REPLAY)
-        finally:
-            bob.stop()
 
     # --- network discovery: the MITM scans for the receiver ------------------
     def test_7_mitm_discovers_receiver(self):
@@ -309,21 +227,6 @@ class TestBroadcastScenarios(unittest.TestCase):
             self.assertIn(bob.fingerprint, {f["fingerprint"] for f in found})
         finally:
             net.all_ipv4 = orig
-            bob.stop()
-
-    # --- a forged message can claim to come from the sender's IP -------------
-    def test_8_forgery_shows_sender_ip(self):
-        port = free_udp_port()
-        bob = self._peer("Bob", port, listen=True)
-        bob.autokey_key = self.keyword
-        try:
-            mitm = mc.MitmChannel(port=port, log=quiet, broadcast_addr=LOOPBACK, data_root=self.tmp)
-            mitm.inject_autokey("Alice", "Bob", self.voice, self.keyword, src_ip="10.0.0.42")
-            self.assertTrue(wait_until(lambda: bob.inbox))
-            msg = bob.inbox[-1]
-            self.assertEqual(msg.sender, "Alice")
-            self.assertEqual(msg.from_addr, "10.0.0.42")        # the spoofed source IP, not the MITM's
-        finally:
             bob.stop()
 
     # --- block mode jams foreign messages, never the MITM's own -------------
@@ -353,31 +256,26 @@ class TestBroadcastScenarios(unittest.TestCase):
             net.flood_garbage = orig
             mitm.stop()
 
-    # --- a jammed message is captured and can be decrypted by the MITM -------
-    def test_11_jammed_message_captured_and_decryptable(self):
+    # --- a jammed message is still captured by the MITM ---------------------
+    def test_11_jammed_message_is_captured(self):
         import net
-        import autokey
         orig = net.flood_garbage
         net.flood_garbage = lambda *a, **k: None                 # don't really flood in the test
         mitm = mc.MitmChannel(port=free_udp_port(), log=quiet, broadcast_addr=LOOPBACK,
                               data_root=self.tmp)
         try:
             mitm.set_block(True)
-            ct = autokey.autokey_encrypt(self.keyword, self.voice)
-            header = {"type": "voice_autokey", "mode": "autokey", "from": "Alice",
+            header = {"type": "voice", "mode": "full", "from": "Alice",
                       "to": "Bob", "msg_id": "jam1"}
-            blob = net.frame_bytes(header, [ct])
+            blob = net.frame_bytes(header, [b"keys", self.voice, b"sig"])
             mid = b"\x33" * 16
             chunks = [blob[i:i + net.BC_CHUNK] for i in range(0, len(blob), net.BC_CHUNK)] or [b""]
             for i, c in enumerate(chunks):                        # deliver the real chunks
                 mitm._on_chunk(mid, len(chunks), i, c, ("9.9.9.9", 7000))
             self.assertTrue(mitm.intercepts)                      # the MITM now sees it
             icpt = mitm.intercepts[-1]
-            self.assertIn("BLOCKED", icpt.note)
-            self.assertEqual(icpt.mode, "autokey")
-            mitm.cryptanalyse(icpt.index)                         # and can decrypt it
-            self.assertEqual(icpt.recovered_keyword, self.keyword)
-            self.assertEqual(icpt.recovered_audio, self.voice)
+            self.assertIn("BLOCKED", icpt.note)                   # captured while jamming the receiver
+            self.assertEqual(icpt.mode, "full")
         finally:
             net.flood_garbage = orig
             mitm.stop()
@@ -397,7 +295,7 @@ class TestBroadcastScenarios(unittest.TestCase):
 
         net.broadcast_frame = spy
         try:
-            mitm._broadcast_own({"type": "voice_autokey"}, [b"x"])
+            mitm._broadcast_own({"type": "voice"}, [b"x"])
             self.assertTrue(seen["registered_first"])
         finally:
             net.broadcast_frame = orig
@@ -419,25 +317,6 @@ class TestBroadcastScenarios(unittest.TestCase):
             self.assertTrue(wait_until(lambda: bob.inbox))
             self.assertEqual(bob.inbox[-1].status, pc.STATUS_OTHER)
         finally:
-            bob.stop()
-
-    # --- autokey arrives by unicast even when broadcast is blocked -----------
-    def test_13_autokey_unicast_delivers_when_broadcast_blocked(self):
-        import net
-        port = free_udp_port()
-        bob = self._peer("Bob", port, listen=True)
-        bob.autokey_key = self.keyword
-        orig = net.all_ipv4
-        net.all_ipv4 = lambda: []                     # no adapters: broadcast reaches nobody
-        try:
-            alice = self._peer("Alice", port)
-            alice.broadcast_addr = "192.0.2.9"        # unreachable; only the unicast can arrive
-            alice.broadcast_voice_autokey("Bob", self.voice, self.keyword, dest_ip=LOOPBACK)
-            self.assertTrue(wait_until(lambda: bob.inbox))
-            self.assertEqual(bob.inbox[-1].status, pc.STATUS_UNVERIFIED)
-            self.assertEqual(bob.inbox[-1].audio, self.voice)
-        finally:
-            net.all_ipv4 = orig
             bob.stop()
 
     # --- the MITM ignores its own echoed-back broadcast ----------------------
@@ -553,7 +432,7 @@ class TestBroadcastScenarios(unittest.TestCase):
         # BROADCAST copy - the sender unicasts its loss-protection copy to the RECEIVER's
         # IP, never to the attacker. The sniffer was bound to this laptop's specific LAN
         # IP, which on Windows does not receive limited broadcast (255.255.255.255), so
-        # the MITM captured nothing (neither full nor autokey). It must bind wildcard.
+        # the MITM captured nothing. It must bind the wildcard address instead.
         import socket as _socket
         import uuid
         import net
@@ -563,8 +442,8 @@ class TestBroadcastScenarios(unittest.TestCase):
         try:
             self.assertEqual(mitm.listener.addr, "")             # wildcard, so broadcast arrives
             mitm.start()
-            header = {"type": "voice", "mode": "autokey", "from": "Alice", "to": "Bob"}
-            blob = net.frame_bytes(header, [b"cipher"])
+            header = {"type": "voice", "mode": "full", "from": "Alice", "to": "Bob"}
+            blob = net.frame_bytes(header, [b"keys", b"cipher", b"sig"])
             snd = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
             snd.sendto(net.pack_chunk(uuid.uuid4().bytes, 1, 0, blob), ("127.0.0.1", mitm.port))
             snd.close()

@@ -121,6 +121,26 @@ missing. Notes:
   `torchcodec` (the `[codec]` extra), as here, but that combination is less
   tested. If anything fails to import, the fallback is used automatically.
 
+**Optional - noise-robust speech-to-text (Record & forge).** The MITM's
+*Record & forge* turns a sentence you speak into text, then re-voices it as the
+sender. The transcriber prefers **faster-whisper** (same accuracy as Whisper,
+faster on CPU, with a built-in voice-activity filter) and falls back to
+**OpenAI Whisper** (which reuses the torch XTTS already pulls in):
+
+```bash
+pip install faster-whisper noisereduce
+```
+
+* `noisereduce` is optional spectral denoising; without it a numpy high-pass and
+  loudness normalization still clean up the take. (Both `noisereduce` and its
+  scipy backend are excluded from the packaged apps, so there the numpy clean-up
+  runs alone.)
+* The model is **`small`** by default (better with background noise than the old
+  `base`). Set `CS401_STT_MODEL=medium` for best accuracy, or `base` on a slow
+  laptop. It downloads once on first use and is offline afterwards.
+* If neither transcriber is installed, the rest of the MITM still runs; only
+  *Record & forge* needs it.
+
 **Optional - fast RSA-256 factoring (yafu).** The MITM's **Factor RSA-256 &
 decrypt** attack cracks the weak 256-bit modulus to recover the DES+AES keys.
 By default it uses **yafu** (Yet Another Factoring Utility), a native tool that

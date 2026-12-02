@@ -6,16 +6,15 @@ channel, so it receives every broadcast - like any other device on the hotspot.
 It can also broadcast its own frames to forge messages.
 
 What it can do:
-  * SNIFF every message (full or autokey).
-  * CRYPTANALYSE an autokey message: recover the keyword from the known WAV
-    header, decrypt the recording, and so obtain a sample of the sender's voice.
-  * FORGE in autokey mode: with the recovered keyword it broadcasts a new
-    message as the sender - a typed sentence spoken in a mimic of the sender's
-    voice (voice_mimic.py), or any WAV. The receiver has no signature to check,
-    so it cannot tell.
-  * FORGE in full mode: it can still try, but it must sign with its own key, so
-    the receiver's signature check rejects it.
-  * REPLAY a captured message.
+  * SNIFF every full-mode message off the broadcast channel.
+  * BREAK full mode by FACTORING the receiver's weak 256-bit RSA (yafu), which
+    unwraps the DES+AES session keys and decrypts the recording - so it also
+    obtains a sample of the sender's voice.
+  * FORGE as the sender: a typed sentence spoken in a mimic of the sender's voice
+    (voice_mimic.py), re-sealed in full mode. It must sign with its own key, so
+    the receiver can play it but flags it TAMPERED (unless the sender's key is
+    also factored).
+  * TAMPER with and REPLAY a captured message.
 """
 
 from __future__ import annotations
@@ -34,7 +33,6 @@ from Crypto.Util.number import inverse
 
 import analysis
 import audio_io
-import autokey
 import crypto_layers as cl
 import factoring
 import net
@@ -49,7 +47,6 @@ class Intercept:
     header: dict
     parts: list
     note: str = ""
-    recovered_keyword: bytes | None = None
     recovered_audio: bytes | None = None
 
     @property
@@ -58,7 +55,7 @@ class Intercept:
 
     @property
     def ciphertext(self) -> bytes:
-        return self.parts[0] if self.mode == "autokey" else self.parts[1]
+        return self.parts[1]
 
     @property
     def label(self) -> str:
@@ -90,7 +87,7 @@ class MitmChannel:
         # sniffer ever sees: the sender's unicast fallback is addressed to the receiver,
         # never to the MITM. The earlier specific-IP bind (so a receiver sharing the
         # MITM's laptop could still get the message via a loopback relay) made the MITM
-        # deaf on a 3-machine setup - it captured neither full nor autokey traffic.
+        # deaf on a 3-machine setup - it captured no voice traffic at all.
         # shortcut: this drops the co-located (receiver + MITM on one laptop) relay; the
         # real demo is three separate machines. To share one laptop, put the receiver on
         # a second machine, or add a loopback relay on its own dedicated UDP port.
@@ -250,7 +247,7 @@ class MitmChannel:
         return icpt
 
     def _on_frame(self, header: dict, parts: list, addr):
-        if header.get("type") not in ("voice", "voice_autokey"):
+        if header.get("type") != "voice":
             return
         self._add_intercept(header, parts, addr)
 
@@ -258,37 +255,9 @@ class MitmChannel:
         ct = icpt.ciphertext
         self.log(f"INTERCEPTED #{icpt.index}: {icpt.label}, msg "
                  f"{str(icpt.header.get('msg_id'))[:8]}, {len(ct):,} B", "step")
-        if icpt.mode == "autokey":
-            self.log("  Weak autokey cipher: no key exchange, no signature. "
-                     "Crackable by known-plaintext on the WAV header.", "warn")
-        else:
-            self.log(f"  Full mode. Entropy {analysis.shannon_entropy(ct):.3f} bits/byte "
-                     f"(8 = random), chi-square {analysis.chi_square_uniform(ct):,.0f}, "
-                     f"WAV markers: {analysis.find_plaintext_markers(ct) or 'none'}", "info")
-
-    # --------------------------------------------------------- cryptanalysis
-    def cryptanalyse(self, index: int) -> str:
-        icpt = self.intercepts[index]
-        if icpt.mode != "autokey":
-            return ("This is a full-mode message (DES+AES+RSA-256). Autokey cryptanalysis "
-                    "does not apply; without the keys it is only static.")
-        self.log(f"Cryptanalysing #{index}: trying the known WAV header against every "
-                 f"keyword length ...", "step")
-        result = autokey.break_autokey(icpt.ciphertext)
-        if not result:
-            icpt.note = "cryptanalysis failed"
-            return "Could not recover the keyword (not a WAV, or keyword too long)."
-        keyword, plaintext, m, rate = result
-        icpt.recovered_keyword, icpt.recovered_audio = keyword, plaintext
-        icpt.note = f"CRACKED key={keyword!r}"
-        path = self.dir / f"cracked_{index}_{icpt.header.get('from', 'x')}.wav"
-        path.write_bytes(plaintext)
-        self.log(f"  RECOVERED keyword {keyword!r} (length {m}, assuming {rate} Hz)", "bad")
-        self.log(f"  Decrypted the voice and saved it to {path.name} - I now have a "
-                 f"sample of the sender's voice.", "bad")
-        return (f"Keyword recovered: {keyword!r} (length {m}).\n"
-                f"The whole voice message was decrypted and saved as {path.name}.\n"
-                f"With this keyword the MITM can read and forge messages freely.")
+        self.log(f"  Full mode. Entropy {analysis.shannon_entropy(ct):.3f} bits/byte "
+                 f"(8 = random), chi-square {analysis.chi_square_uniform(ct):,.0f}, "
+                 f"WAV markers: {analysis.find_plaintext_markers(ct) or 'none'}", "info")
 
     # --------------------------------------------------------------- forgery
     def _broadcast_own(self, header: dict, parts: list):
@@ -329,24 +298,17 @@ class MitmChannel:
                   "src_ip": icpt.src}          # claim to come from the sender's IP
         self._broadcast_own(header, [sealed.enc_keys, sealed.ciphertext, sealed.signature])
 
-    def inject_autokey(self, from_name: str, to_name: str, audio: bytes, keyword: bytes,
-                       note: str = "FORGED", src_ip: str = ""):
-        header = {"type": "voice_autokey", "mode": "autokey", "from": from_name, "to": to_name,
-                  "msg_id": uuid.uuid4().hex,
-                  "timestamp": datetime.now().isoformat(timespec="seconds")}
-        if src_ip:
-            header["src_ip"] = src_ip        # make it look like it came from the sender's IP
-        ct = autokey.autokey_encrypt(keyword, audio)
-        self._broadcast_own(header, [ct])
-        origin = f" from the sender's IP {src_ip}" if src_ip else ""
-        self.log(f"ACTIVE ATTACK: broadcast a {note} autokey message as '{from_name}'{origin} "
-                 f"to '{to_name}' ({len(audio):,} B voice). The receiver cannot verify it.", "bad")
-
     def forge_ai_voice(self, index: int, text: str, voice_index: int = 0):
-        """Mimic the sender's voice saying `text`, then send it as the sender."""
+        """Mimic the sender's voice saying `text`, then send it as the sender (full mode).
+
+        The MITM needs a sample of the sender's voice, which it gets by breaking the
+        intercepted full-mode message (Factor RSA-256). The synthesized clip is then
+        re-sealed with the receiver's REAL public key but signed with the MITM's OWN
+        key, so the receiver can play it yet flags it TAMPERED."""
         icpt = self.intercepts[index]
-        if icpt.recovered_keyword is None:
-            raise RuntimeError("cryptanalyse this autokey message first to recover the keyword")
+        if not icpt.recovered_audio:
+            raise RuntimeError("break this message first (Factor RSA-256 & decrypt) so the MITM "
+                               "has a sample of the sender's voice to clone")
         engine = "Coqui XTTS v2 clone" if voice_mimic.xtts_available() else "pyttsx3 simulation"
         self.log(f"Synthesising '{text[:40]}...' in a mimic of "
                  f"'{icpt.header.get('from')}'s voice ({engine}) ...", "step")
@@ -359,8 +321,11 @@ class MitmChannel:
             fake = audio_io.make_tone(seconds=4, freqs=(900.0, 600.0))
         path = self.dir / f"forged_ai_{index}.wav"
         path.write_bytes(fake)
-        self.inject_autokey(icpt.header.get("from", "?"), icpt.header.get("to", "?"),
-                            fake, icpt.recovered_keyword, note="AI-VOICE", src_ip=icpt.src)
+        self.log(f"ACTIVE ATTACK: sending a forged full-mode message as '{icpt.header.get('from')}' "
+                 f"with the cloned voice, signed with the MITM's OWN key.", "bad")
+        self._send_full_as_sender(icpt, fake)
+        self.log("  The receiver plays the cloned voice, but the signature does not match the "
+                 "sender's pinned key, so it is flagged TAMPERED.", "warn")
         return str(path)
 
     def forge_full(self, index: int):
@@ -373,7 +338,7 @@ class MitmChannel:
         (impersonating the sender in full mode)."""
         icpt = self.intercepts[index]
         if icpt.mode != "full":
-            raise RuntimeError("full-mode message needed - autokey has no signature to defeat")
+            raise RuntimeError("a full-mode voice message is required here")
         if not icpt.recovered_audio:
             raise RuntimeError("break this full-mode message first (Factor RSA-256 & decrypt) "
                                "so the forgery carries the real recovered audio")
@@ -393,8 +358,7 @@ class MitmChannel:
         altered sections and see the message marked TAMPERED."""
         icpt = self.intercepts[index]
         if icpt.mode != "full":
-            raise RuntimeError("the tamper demo needs a FULL-mode message; autokey carries no "
-                               "signature to defeat - use 'Forge AI voice' for autokey.")
+            raise RuntimeError("the tamper demo needs a full-mode voice message")
         if not icpt.recovered_audio:
             raise RuntimeError("break this full-mode message first (Factor RSA-256 & decrypt) "
                                "so the tamper can edit the real recovered audio")
@@ -418,7 +382,7 @@ class MitmChannel:
     def try_rsa(self, index: int) -> str:
         icpt = self.intercepts[index]
         if icpt.mode != "full":
-            return "This is an autokey message - there is no RSA key block here."
+            return "No RSA key block to try in this message."
         try:
             cl.unwrap_keys(self.attacker_key, icpt.parts[0])
             return "Unexpected: the key block opened with the MITM's key."
@@ -439,7 +403,7 @@ class MitmChannel:
         background thread so the GUI stays responsive."""
         icpt = self.intercepts[index]
         if icpt.mode != "full":
-            raise RuntimeError("full-mode message needed - autokey carries no RSA to factor")
+            raise RuntimeError("a full-mode message is required to factor the RSA")
         pub = self._fetch_receiver_pubkey()
         n, e = int(pub.n), int(pub.e)
         self.log(f"Fetched the receiver's public key ({n.bit_length()}-bit modulus). Factoring it "

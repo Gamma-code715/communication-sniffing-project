@@ -5,14 +5,9 @@ The voice message travels over a UDP BROADCAST channel (net.BroadcastListener):
 the sender broadcasts onto the hotspot and the receiver AND the MITM both pick
 it up just by listening. The MITM is not a hop in the route.
 
-Two sending modes:
-  * FULL   - DES + AES + RSA-256(keys) + a sender signature. Needs the receiver's
-             public key, exchanged once over TCP and pinned (the trusted channel).
-             A forged or tampered message fails the signature check.
-  * AUTOKEY- the weak "simple cipher" mode. A shared typed passphrase (the
-             keyword) encrypts the recording with the autokey cipher. NO key
-             exchange and NO signature, so the receiver cannot tell a genuine
-             message from one the MITM cracked and re-sent (see autokey.py).
+Full mode: DES + AES + RSA-256(keys) + a sender signature. It needs the receiver's
+public key, exchanged once over TCP and pinned (the trusted channel); a forged or
+tampered message fails the signature check, so the receiver detects it.
 """
 
 from __future__ import annotations
@@ -27,7 +22,6 @@ from pathlib import Path
 
 from Crypto.PublicKey import RSA
 
-import autokey
 import crypto_layers as cl
 import net
 from audio_io import wav_info
@@ -36,7 +30,6 @@ STATUS_VERIFIED = "VERIFIED"
 STATUS_TAMPERED = "TAMPERED"
 STATUS_REPLAY = "REPLAY"
 STATUS_UNKNOWN = "UNKNOWN SENDER"
-STATUS_UNVERIFIED = "UNVERIFIED"   # autokey mode: no signature to check
 STATUS_OTHER = "OTHER RECIPIENT"   # genuine signed message addressed to someone else
 SEEN_CAP = 10000                   # most-recent message ids kept for replay detection
 
@@ -82,7 +75,6 @@ class PeerNode:
         # sender's key, so an attacker cannot quietly register under someone's name.
         self.approve_contact = approve_contact or (lambda name, ip, fp: True)
         self.broadcast_addr = broadcast_addr
-        self.autokey_key: bytes | None = None   # shared passphrase for autokey mode
 
         self.private_key = cl.load_or_create_identity(self.dir / "private_key.pem")
         self.public_key = self.private_key.publickey()
@@ -229,31 +221,6 @@ class PeerNode:
                  f"arrives even if the network blocks broadcast)", "step")
         return sealed
 
-    def broadcast_voice_autokey(self, to_name: str, audio: bytes, keyword: bytes, dest_ip: str = "",
-                                on_progress=None):
-        """AUTOKEY mode: one weak cipher, no keys, no signature."""
-        if not keyword:
-            raise RuntimeError("type a shared keyword first")
-        meta = {"from": self.name, "to": safe_name(to_name), "msg_id": uuid.uuid4().hex,
-                "timestamp": datetime.now().isoformat(timespec="seconds")}
-        self.log(f"Encrypting message {meta['msg_id'][:8]} with the autokey cipher "
-                 f"(keyword {len(keyword)} bytes, no signature) ...", "step")
-        ciphertext = autokey.autokey_encrypt(keyword, audio)
-        header = {"type": "voice_autokey", "mode": "autokey", **meta}
-        # Autokey has no key exchange, so take the receiver's IP from the field;
-        # fall back to a pinned IP if this name was key-exchanged before. Unicast
-        # there so it also arrives on networks that block broadcast.
-        c = self.contacts.get(safe_name(to_name))
-        target = dest_ip or (c["ip"] if c and c.get("ip") else "")
-        unicast = [target] if target else []
-        mid, n, size = net.broadcast_frame(header, [ciphertext],
-                                           port=self.channel.port, addr=self.broadcast_addr, unicast=unicast,
-                                           on_progress=on_progress)
-        extra = f" + unicast to {target}" if target else ""
-        self.log(f"Broadcast {size:,} B in {n} packets{extra} - the MITM can crack this by "
-                 f"cryptanalysis of the WAV header", "warn")
-        return ciphertext
-
     # ---------------------------------------------------------------- receiving
     def _handle(self, header: dict, parts: list, addr):
         """TCP control plane: only the one-time key exchange (full mode)."""
@@ -279,8 +246,6 @@ class PeerNode:
         kind = header.get("type")
         if kind == "voice":
             self._receive_voice(header, parts, addr)
-        elif kind == "voice_autokey":
-            self._receive_autokey(header, parts, addr)
 
     def _save_received(self, audio, sender, status, msg_id):
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -304,48 +269,6 @@ class PeerNode:
         else:
             with self.seen_path.open("a") as f:
                 f.write(msg_id + "\n")
-
-    def _receive_autokey(self, header: dict, parts: list, addr) -> ReceivedMessage:
-        sender = safe_name(header.get("from", "?"))
-        msg_id = str(header.get("msg_id"))
-        # a frame may claim a source IP (src_ip); autokey has no way to check it
-        claimed = str(header.get("src_ip") or addr[0])
-        self.log(f"Incoming AUTOKEY message {msg_id[:8]} claiming to be from '{sender}' "
-                 f"({len(parts[0]):,} B, from {claimed})", "step")
-        audio, error = None, None
-        if not self.autokey_key:
-            error = "no shared keyword is set"
-        else:
-            try:
-                audio = autokey.autokey_decrypt(self.autokey_key, parts[0])
-                wav_info(audio)                 # raises if not a valid WAV
-            except Exception as exc:
-                audio, error = None, f"autokey decryption failed: {exc}"
-
-        with self._lock:
-            replay = msg_id in self.seen_ids
-            if not replay and audio:
-                self._remember(msg_id)
-        if error:
-            status = STATUS_TAMPERED
-            detail = f"Could not read this autokey message: {error}."
-        elif replay:
-            status = STATUS_REPLAY
-            detail = f"Autokey message {msg_id[:8]} was already received once: a REPLAY."
-        else:
-            status = STATUS_UNVERIFIED
-            detail = ("Autokey mode has NO signature: this plays, but the receiver cannot "
-                      "prove it really came from the named sender. Anyone who knows or "
-                      "cracked the keyword could have sent it.")
-        duration = wav_info(audio)["seconds"] if audio else None
-        saved = self._save_received(audio, sender, status, msg_id) if audio else None
-        msg = ReceivedMessage(msg_id, sender, status, False, audio, error, detail,
-                              datetime.now().strftime("%H:%M:%S"), claimed, "",
-                              len(parts[0]), duration, saved)
-        self.inbox.append(msg)
-        self.log(f"Result: {status} - {detail}", "warn" if status == STATUS_UNVERIFIED else "bad")
-        self.on_message(msg)
-        return msg
 
     def _receive_voice(self, header: dict, parts: list, addr) -> ReceivedMessage:
         if len(parts) != 3:

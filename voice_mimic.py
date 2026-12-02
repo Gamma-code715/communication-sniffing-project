@@ -1,8 +1,8 @@
 """
 voice_mimic.py (project v2) - the MITM's voice forgery.
 
-The attack it supports: in the weak autokey mode the MITM decrypts an intercepted
-recording, so it has a sample of the sender's real voice. It then types a NEW
+The attack it supports: after breaking a full-mode message (factoring the weak
+256-bit RSA), the MITM has a sample of the sender's real voice. It then types a NEW
 sentence and produces a fake "voice message from the sender".
 
 Two engines, tried in this order:

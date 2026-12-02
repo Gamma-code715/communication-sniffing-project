@@ -5,12 +5,12 @@ mitm.py (project v2) - run this on the MAN-IN-THE-MIDDLE laptop.
 
 The MITM just listens on the shared broadcast voice channel (it is not a hop in
 the route). It can:
-  * sniff every message,
-  * CRYPTANALYSE an autokey message to recover the keyword and the sender's
-    voice,
+  * sniff every full-mode message,
+  * BREAK full mode by factoring the receiver's weak 256-bit RSA (yafu), which
+    decrypts the voice and yields a sample of the sender's voice,
   * FORGE a message - a typed sentence spoken in a mimic of the sender's voice,
-    sent as the sender. In autokey mode the receiver cannot tell; in full mode
-    the signature catches it.
+    re-sealed in full mode. It signs with its own key, so the receiver can play
+    it but the signature check flags it TAMPERED.
 """
 
 from __future__ import annotations
@@ -145,8 +145,8 @@ class MitmApp(TkApp):
                                          variable=self.block_var, command=self.toggle_block)
         self.block_chk.grid(row=7, column=0, sticky="w", pady=(px(self.root, 10), 0))
         self.forge_label = ttk.Label(body, style="Helper.TLabel", text=(
-            "Autokey: Cryptanalyse first to recover the keyword and voice. Full mode: "
-            "Factor RSA-256 & decrypt first - forge and tamper re-use that recovered audio."))
+            "Factor RSA-256 & decrypt a message first - forge and tamper re-use that "
+            "recovered audio (and the sender's voice sample)."))
         self.forge_label.grid(row=8, column=0, sticky="w", pady=(px(self.root, 6), 0))
         progf = ttk.Frame(body, style="Card.TFrame")       # pack-only host (body uses grid)
         progf.grid(row=9, column=0, sticky="ew")
@@ -168,8 +168,7 @@ class MitmApp(TkApp):
         rows = [
             [("\U0001f3a7 Listen in", self.listen), ("■ Stop", audio_io.stop_playback),
              ("Byte statistics", self.stats)],
-            [("\U0001f513 Cryptanalyse (autokey)", self.cryptanalyse), ("Brute-force (full)", self.brute_force),
-             ("Try RSA with my key", self.try_rsa)],
+            [("Brute-force (full)", self.brute_force), ("Try RSA with my key", self.try_rsa)],
         ]
         for r, row in enumerate(rows):
             for c, (text, cmd) in enumerate(row):
@@ -203,8 +202,8 @@ class MitmApp(TkApp):
         if active:
             self.mode_label.config(text="ACTIVE: you can crack a message, then forge or replay "
                                         "one onto the channel as the sender.")
-            self.forge_label.config(text="Cryptanalyse an autokey message first - that recovers "
-                                         "the keyword and a sample of the sender's voice.")
+            self.forge_label.config(text="Factor RSA-256 & decrypt a message first - that recovers "
+                                         "the audio and a sample of the sender's voice.")
         else:
             self.mode_label.config(text="PASSIVE: you only listen and try to decrypt. Nothing is "
                                         "sent onto the channel. Switch to Active to tamper or forge.")
@@ -347,10 +346,10 @@ class MitmApp(TkApp):
             return
         if icpt.recovered_audio:
             audio_io.play_wav(icpt.recovered_audio)
-            self.log("Playing the DECRYPTED voice (recovered by cryptanalysis).", "bad")
+            self.log("Playing the DECRYPTED voice (recovered by the RSA break).", "bad")
         else:
             audio_io.play_wav(audio_io.bytes_as_noise_wav(icpt.ciphertext))
-            self.log("Playing the ciphertext as audio -> static. Crack it first to hear the voice.", "warn")
+            self.log("Playing the ciphertext as audio -> static. Factor RSA-256 first to hear the voice.", "warn")
 
     def stats(self):
         icpt = self._selected()
@@ -358,20 +357,12 @@ class MitmApp(TkApp):
             show_histogram_window(self.root, "Statistical view of the intercepted message",
                                   [("Intercepted bytes", icpt.ciphertext, "#c01c28")])
 
-    def cryptanalyse(self):
-        icpt = self._selected()
-        if not icpt or not self.chan:
-            return
-        self.background(self.chan.cryptanalyse, icpt.index,
-                        done=lambda summary: (self._update_row(icpt),
-                                              messagebox.showinfo("Cryptanalysis", summary)))
-
     def brute_force(self):
         icpt = self._selected()
         if not icpt:
             return
         if icpt.mode != "full":
-            messagebox.showinfo("Brute force", "This is an autokey message - use Cryptanalyse instead.")
+            messagebox.showinfo("Brute force", "No DES+AES key block to brute-force in this message.")
             return
         self.log("Brute-force: trying random DES+AES key pairs for 5 s ...", "step")
 
@@ -401,8 +392,7 @@ class MitmApp(TkApp):
         if not icpt or not self.chan:
             return
         if icpt.mode != "full":
-            messagebox.showinfo("Factor RSA", "Select a FULL-mode message. Autokey has no RSA to "
-                                              "factor - use Cryptanalyse for autokey.")
+            messagebox.showinfo("Factor RSA", "Select a full-mode voice message to factor.")
             return
         ip = self.recv_ip.get().strip()
         if not ip:
@@ -454,9 +444,9 @@ class MitmApp(TkApp):
         icpt = self._selected()
         if not icpt or not self.chan:
             return
-        if icpt.recovered_keyword is None:
-            messagebox.showwarning("Crack first", "Cryptanalyse this autokey message first to "
-                                                  "recover the keyword and the sender's voice.")
+        if icpt.recovered_audio is None:
+            messagebox.showwarning("Break it first", "Factor RSA-256 & decrypt this message first "
+                                                     "so the MITM has the sender's voice to clone.")
             return
         text = self.text_entry.get().strip()
         if not text:
@@ -481,8 +471,8 @@ class MitmApp(TkApp):
             return
         if icpt.recovered_audio is None:
             messagebox.showwarning("Recover the voice first",
-                                   "Cryptanalyse (autokey) or Factor RSA-256 (full) on this message "
-                                   "first, so I have the sender's voice to clone.")
+                                   "Factor RSA-256 & decrypt this message first, so I have the "
+                                   "sender's voice to clone.")
             return
         self.toggle_recording(self.recorder, self.rec_forge_btn, "\U0001f3a4 Record & forge",
                               on_wav=self._transcribe_then_forge)
@@ -558,9 +548,7 @@ class MitmApp(TkApp):
         if not icpt or not self.chan:
             return
         if icpt.mode != "full":
-            messagebox.showinfo("Tamper demo", (
-                "Select a FULL-mode message. Autokey has no signature to defeat - "
-                "use 'Forge AI voice' for autokey instead."))
+            messagebox.showinfo("Tamper demo", "Select a full-mode voice message to tamper with.")
             return
         if not icpt.recovered_audio:
             messagebox.showwarning("Break it first", "Tamper edits the REAL recovered audio. "

@@ -57,7 +57,7 @@ def downsample_wav(wav_bytes: bytes, target_rate: int = 8000) -> bytes:
     A short moving average before decimation knocks down the worst aliasing;
     speech energy sits below 4 kHz, so 8 kHz stays clearly intelligible. numpy
     only - scipy is excluded from the packaged apps. The standard 44-byte PCM
-    header is preserved, so the autokey known-plaintext attack still applies."""
+    header is preserved so the decoded audio stays a valid WAV."""
     arr, rate = wav_to_array(wav_bytes)
     if rate <= target_rate:
         return wav_bytes

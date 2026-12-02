@@ -20,8 +20,7 @@ cryptanalysis section. Because a 256-bit modulus is tiny:
 
 Integrity + authenticity (kept from v1, adapted to RSA-256): the sender signs
 the whole envelope with its private key, so a message the MITM changes or builds
-itself fails verification - UNLESS the sender used the weak autokey-only mode,
-which carries no signature at all (see autokey.py).
+itself fails verification and the receiver flags it as tampered.
 
 Receiver order is the reverse: verify signature -> RSA -> AES -> DES.
 """

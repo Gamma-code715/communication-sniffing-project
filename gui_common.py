@@ -50,7 +50,7 @@ LEVEL_COLORS = {"info": INK, "step": "#38BDF8", "ok": "#10B981",
                 "warn": "#F59E0B", "bad": "#EF4444", "dim": MUTED}
 STATUS_COLORS = {"VERIFIED": "#10B981", "TAMPERED": "#EF4444",
                  "REPLAY": "#EF4444", "UNKNOWN SENDER": "#F59E0B",
-                 "UNVERIFIED": "#F59E0B", "OTHER RECIPIENT": "#64748B"}
+                 "OTHER RECIPIENT": "#64748B"}
 # kept for callers that still import them
 FONT, FONT_SEMI, FONT_HEAD = UI, UI_SEMI, ("Segoe UI Semibold", 11)
 
@@ -256,7 +256,7 @@ class TkApp:
 
     def relayout(self) -> None:
         """Recompute the scroll viewport after content is shown/hidden (e.g. the sender's
-        full/autokey panels, or a progress bar appearing). Without this, a frame packed into
+        dynamic panels, or a progress bar appearing). Without this, a frame packed into
         the canvas-embedded host is not re-measured until the window is resized - which is why
         switching mode used to need a minimize/maximize to appear."""
         if getattr(self, "_scroll_inner", None) is None:

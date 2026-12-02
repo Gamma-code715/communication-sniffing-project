@@ -17,7 +17,11 @@ quadratic sieve (**yafu**) to decrypt, and can forge messages in the sender's cl
 (**XTTS v2** + **Whisper**).
 
 The new requirements turn this into a **live, call-style** system with a more capable attacker, and
-simplify the crypto story by dropping the autokey mode.
+simplify the crypto story by dropping the autokey mode. The attacker model also changes: the MITM is
+**not on the network from the start** — it guesses the hotspot password, connects, inserts itself into an
+**already-running** call (ARP spoofing), and then chooses a **passive** attack (decrypt and listen) or an
+**active** attack (block the Receiver and forge the Sender's voice). That "joins late" timing has a
+concrete crypto consequence (periodic rekeying) detailed in §3.2.1.
 
 ---
 
@@ -57,17 +61,68 @@ simplify the crypto story by dropping the autokey mode.
   - `net.py` — replace "reassemble all chunks or fail (20 s reaper)" with an **RTP-like** path: per-frame
     **sequence number + timestamp**, play-or-drop, small jitter buffer; loss degrades the call, never
     kills it.
-  - `crypto_layers.py`, `peer_core.py` — **session-key model** (as in SRTP): one RSA key exchange at call
-    setup establishes a symmetric **session key** (RSA still wraps it, so **yafu still breaks the call**);
-    each frame is then encrypted with **AES-CTR/GCM** under that key, authenticated by a **per-frame MAC**
-    or a periodic signature (per-frame RSA signing is far too slow).
+  - `crypto_layers.py`, `peer_core.py` — **session-key model** (as in SRTP): RSA transports the **DES+AES
+    session keys** once at call setup (**RSA never encrypts the audio**); every audio frame is then
+    encrypted with **DES+AES in CTR mode** under those keys (CTR so each frame is independently
+    decryptable despite loss), authenticated by a **per-frame MAC** (per-frame RSA signing is far too
+    slow). The keys are **re-sent periodically (rekeying)** so a MITM that joins mid-call can still obtain
+    them — see §3.2.1.
   - `sender.py`, `receiver.py` — GUIs become **Start call / End call** instead of Record / Send.
   - `mitm_core.py`, `mitm.py` — intercept, decrypt, jam and forge operate on the live frame stream.
 - **Feasibility:** feasible, but it is the largest change and touches the core. Expect this to be the
   bulk of the work.
 - **Tests:** end-to-end **latency** sub-second; **loss tolerance** (drop 5–20 % of frames, call continues);
-  **session crypto** (one RSA exchange → AES stream; MITM factoring the RSA recovers the session key and
-  decrypts the whole stream); **continuity** of a 60 s call; live forgery streamed in real time.
+  **session crypto** (DES+AES stream under session keys; MITM factoring the RSA recovers the keys and
+  decrypts the stream); **continuity** of a 60 s call; live forgery streamed in real time.
+
+#### 3.2.1 Session keys, rekeying, and the late-joining MITM
+
+The MITM is **not present at call setup** — it guesses the hotspot password, connects, and only *then*
+inserts itself (via ARP spoofing) into an **already-established** Sender↔Receiver call. Two facts follow:
+
+1. **RSA only transports the keys; DES+AES encrypt the audio.** At setup the Sender generates random
+   DES (8 B) and AES (16 B) **session keys**, RSA-wraps them with the Receiver's public key, signs the
+   block, and sends it once; every audio frame for the call is then DES+AES-encrypted under those keys.
+   So *reading the call = obtaining the session keys*, and the only thing protecting them is the
+   256-bit RSA that wrapped them.
+2. **A late joiner missed the one-time key delivery**, so it cannot decrypt — unless the protocol
+   **re-sends the RSA-wrapped session keys periodically (rekeying, every few seconds / every *K* frames,
+   each tagged with a `key_epoch`)**. Rekeying is standard (SRTP/DTLS) and is **required** here: it gives
+   the late MITM a capture opportunity after it joins. **Design decision: add periodic rekeying.** (The
+   current *message* model already behaves this way because each message carries its own wrapped keys;
+   streaming loses that property unless rekeyed.)
+
+The MITM fetches **both** parties' public keys over TCP 5001 at any time (they answer `pubkey_request`),
+so joining late does not stop it from getting the keys it needs to factor. It then chooses:
+
+- **Passive (listen & decrypt)** — needs the **Receiver's** key. Capture the next rekey block → factor
+  the Receiver's 256-bit modulus (yafu) → unwrap → DES+AES session keys → decrypt all frames from that
+  epoch onward. (It only misses audio sent before its first captured rekey.)
+- **Active (block & forge)** — needs the **Sender's** key. To forge *undetectably* (not merely be flagged
+  TAMPERED), the MITM must sign as the Sender, so it factors the **Sender's** 256-bit modulus → the
+  Sender's private key. It then **drops the real Sender's frames** (block) and **impersonates a rekey
+  "from the Sender"**: new session keys wrapped with the Receiver's public key, **signed with the Sender's
+  factored key**, followed by cloned-voice frames. The Receiver verifies against the Sender's pinned key,
+  which now matches, and accepts the forged call as genuine. (Without factoring the Sender's key, the
+  forgery is still *detected* as TAMPERED — a useful contrast to demonstrate.)
+
+So the sharpened thesis: **256-bit RSA is weak for both parties** — factoring the Receiver's key buys
+*reading*, factoring the Sender's key buys *impersonation* — and yafu does each in seconds, fast enough
+to run live. This also means the active forgery does **not** require decrypting the original stream; it
+replaces the session entirely.
+
+**Implementation specifics for this:**
+
+- `peer_core.py` — a rekey timer: periodically re-run `establish_session`, send a fresh signed,
+  RSA-wrapped key block with an incrementing `key_epoch`; frames carry their epoch; the Receiver swaps
+  keys on each valid rekey.
+- `mitm_core.py` — *passive:* capture a rekey block, `break_rsa(receiver_pub)`, `open_session`, decrypt
+  that epoch onward. *active:* `break_rsa(sender_pub)` → Sender private key; generate a new session,
+  wrap to the Receiver's public key, **sign with the Sender's key**, send as a rekey, stream cloned-voice
+  frames, and drop the real Sender's frames in the relay.
+- `mitm.py` — a **Passive / Active** mode switch alongside the Wi-Fi scan/crack panel.
+- `arp_spoof.py` — already intercepts and can selectively drop; active mode couples "drop real" with
+  "inject forged."
 
 ### 3.3 Wi-Fi access — scan, crack, connect
 - **Goal:** the MITM is **not** pre-connected: scan networks, choose the hotspot, recover its password,
@@ -92,8 +147,11 @@ simplify the crypto story by dropping the autokey mode.
   recovered password and confirm a subnet IP.
 
 ### 3.4 Jam toggle that swaps the real message for a forgery
-- **Goal:** one on/off control that **blocks the Receiver's real audio** and lets the MITM **forge as the
-  Sender**, so the Receiver sees/plays **only** the forgery.
+- **Goal:** this is the MITM's **active attack** (§3.2.1): one on/off control that **blocks the Receiver's
+  real audio** and lets the MITM **forge as the Sender**, so the Receiver sees/plays **only** the forgery.
+  For the forgery to be **accepted as genuine** rather than flagged TAMPERED, the MITM signs as the Sender
+  with the Sender's **factored** private key (§3.2.1); without that it still blocks and injects, but the
+  Receiver detects the forgery.
 - **Files:** `mitm_core.py` (coordinate jam + forge), `arp_spoof.py` (drop-while-relaying), `mitm.py`
   (the toggle + status).
 - **Implementation:**
@@ -151,8 +209,12 @@ simplify the crypto story by dropping the autokey mode.
    a rolling reference (no training).
 3. **Live streaming changes the cryptanalysis story:** the per-message WAV-header known-plaintext attack
    disappears; removing autokey (§3.1) makes this a non-issue, leaving the RSA/yafu break as the demo.
-4. **Per-frame public-key crypto is infeasible;** live mode must use a session key (RSA wraps it once),
-   which is standard (SRTP) and preserves the yafu attack.
+4. **Per-frame public-key crypto is infeasible;** live mode uses DES+AES **session keys** that RSA wraps,
+   which preserves the yafu attack (RSA never encrypts the audio).
+5. **The MITM joins *after* call setup, so the session must rekey** — the RSA-wrapped keys are re-sent
+   periodically (§3.2.1); without rekeying a late joiner can never obtain the keys to decrypt. Passive
+   decryption needs the **Receiver's** factored key; **undetectable** active forgery needs the **Sender's**
+   factored key (otherwise the forgery is correctly flagged TAMPERED).
 
 ---
 
@@ -177,7 +239,8 @@ simplify the crypto story by dropping the autokey mode.
 |---|---|
 | Autokey removal | full-mode end-to-end passes; no autokey references remain |
 | Live streaming | sub-second latency; 5–20 % frame loss still plays; 60 s call continuity; session-key setup |
-| Crypto under streaming | one RSA exchange → AES stream; MITM factors RSA → recovers session key → decrypts stream |
+| Crypto under streaming | DES+AES stream under session keys; periodic rekey tagged by `key_epoch`; each frame independently decryptable despite loss |
+| Late-join MITM | joins mid-call, captures a rekey → factors Receiver key → decrypts from that epoch (passive); factors Sender key → signs a forged session the Receiver accepts as genuine (active); without the Sender key the forgery is flagged TAMPERED |
 | Wi-Fi | scan lists SSIDs; crack finds weak/patterned but not random passwords; `.hc22000` export; connect gets IP |
 | Jam toggle | ON → Receiver gets only the forgery; OFF → Sender resumes |
 | STT | word-error-rate drops with denoise + bigger model across noise levels |

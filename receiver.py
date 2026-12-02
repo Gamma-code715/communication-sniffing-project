@@ -22,7 +22,7 @@ import net
 from crypto_layers import DATA_HOME
 from gui_common import (MUTED, RECEIVER_ACCENT, STATUS_COLORS, TkApp, labeled_entry, px,
                         read_port)
-from peer_core import STATUS_OTHER, STATUS_TAMPERED, STATUS_UNVERIFIED, STATUS_VERIFIED, PeerNode
+from peer_core import STATUS_OTHER, STATUS_TAMPERED, STATUS_VERIFIED, PeerNode
 
 DATA_ROOT = DATA_HOME / "receiver"
 
@@ -57,14 +57,9 @@ class ReceiverApp(TkApp):
         self.start_btn.grid(row=0, column=4)
         self.fp_label = ttk.Label(body, style="Helper.TLabel", text="")
         self.fp_label.grid(row=1, column=0, columnspan=6, sticky="w", pady=(px(self.root, 6), 0))
-        ttk.Label(body, text="Autokey number").grid(row=2, column=0, sticky="w", pady=(px(self.root, 6), 0))
-        digits_only = (self.root.register(lambda P: P.isdigit() or P == ""), "%P")
-        self.keyword_entry = ttk.Entry(body, width=20, validate="key", validatecommand=digits_only)
-        self.keyword_entry.grid(row=2, column=1, columnspan=2, sticky="w", pady=(px(self.root, 6), 0))
-        self.keyword_entry.bind("<KeyRelease>", lambda e: self._set_keyword())
         ttk.Label(body, style="Helper.TLabel", text=(
-            "Set the SAME number as the sender to read autokey messages. Full-mode messages "
-            "ignore it.")).grid(row=3, column=0, columnspan=6, sticky="w", pady=(px(self.root, 2), 0))
+            "Full mode only: a message is trusted only if its signature matches the sender's "
+            "pinned key.")).grid(row=2, column=0, columnspan=6, sticky="w", pady=(px(self.root, 6), 0))
 
         # ---- Trusted senders
         wrap, body = self.section(main, "Trusted senders",
@@ -147,7 +142,6 @@ class ReceiverApp(TkApp):
         self.fp_label.config(text=f"Your key fingerprint: {self.node.fingerprint}  (RSA-256)")
         self.banner.config(text="Listening on the voice channel. New messages appear here.",
                            bg="#0B0D11", fg="#8A93A3")
-        self._set_keyword()
         for w in (self.name_entry, self.port_entry, self.start_btn):
             w.config(state=tk.DISABLED)
         self.forget_btn.config(state=tk.NORMAL)
@@ -167,11 +161,6 @@ class ReceiverApp(TkApp):
             self._recv_mid = mid
             self._prog_begin(self.recv_prog, total)
         self._prog_step(self.recv_prog, received, total, f"Receiving {received} / {total} packets ...")
-
-    def _set_keyword(self):
-        if self.node:
-            kw = self.keyword_entry.get().encode()
-            self.node.autokey_key = kw if kw else None
 
     # ======================================================= trusted senders
     def _approve_sender(self, name: str, ip: str, fp: str) -> bool:
@@ -213,15 +202,6 @@ class ReceiverApp(TkApp):
         if msg.status == STATUS_VERIFIED:
             if self.autoplay.get() and msg.audio:
                 audio_io.play_wav(msg.audio)
-        elif msg.status == STATUS_UNVERIFIED:
-            # autokey mode: it plays, but there is nothing to verify the sender
-            if self.autoplay.get() and msg.audio:
-                audio_io.play_wav(msg.audio)
-            self.root.bell()
-            messagebox.showwarning("UNVERIFIED (autokey) message", (
-                f"{msg.detail}\n\nClaimed sender: {msg.sender}\nArrived from: {msg.from_addr}\n\n"
-                f"This message plays, but in autokey mode there is NO signature, so it could "
-                f"have been forged by anyone who cracked the keyword."))
         elif msg.status == STATUS_OTHER:
             pass    # genuine message addressed to someone else: show it quietly, no alarm
         else:
@@ -258,8 +238,7 @@ class ReceiverApp(TkApp):
         if not msg.audio:
             messagebox.showinfo("Play", f"This message could not be decrypted:\n{msg.error}")
             return
-        # TAMPERED full-mode audio can be loud static; play it quietly. UNVERIFIED
-        # autokey audio is clean voice, so play it normally.
+        # A TAMPERED message may contain altered audio; play it quietly.
         quiet = msg.status == STATUS_TAMPERED
         if msg.status != STATUS_VERIFIED:
             self.log(f"Playing UNTRUSTED ({msg.status}) content{' at 30% volume' if quiet else ''}", "warn")

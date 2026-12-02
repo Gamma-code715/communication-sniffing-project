@@ -1,5 +1,5 @@
 """
-Project v2 - UNIT TESTS for the crypto engine, the autokey cipher and its break.
+Project v2 - UNIT TESTS for the crypto engine and the audio tools.
 Run:  python -m unittest test_crypto -v
 """
 
@@ -13,7 +13,6 @@ from Crypto.Random import get_random_bytes
 
 import analysis
 import audio_io
-import autokey
 import crypto_layers as cl
 import peer_core as pc
 
@@ -82,40 +81,7 @@ class TestLayers(unittest.TestCase):
         self.assertEqual(analysis.find_plaintext_markers(sealed.ciphertext), [])
 
 
-class TestAutokey(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.audio = audio_io.make_tone(seconds=1.0)
-
-    def test_11_roundtrip_keeps_length(self):
-        ct = autokey.autokey_encrypt(b"SECRET", self.audio)
-        self.assertEqual(len(ct), len(self.audio))
-        self.assertEqual(autokey.autokey_decrypt(b"SECRET", ct), self.audio)
-
-    def test_12_various_keyword_lengths(self):
-        for kw in (b"a", b"keyword12", b"x" * 30):
-            ct = autokey.autokey_encrypt(kw, self.audio)
-            self.assertEqual(autokey.autokey_decrypt(kw, ct), self.audio)
-
-    def test_13_wrong_keyword_is_not_wav(self):
-        ct = autokey.autokey_encrypt(b"RIGHTKEY", self.audio)
-        self.assertNotEqual(autokey.autokey_decrypt(b"WRONGKEY", ct)[:4], b"RIFF")
-
-    def test_14_header_matches_module(self):
-        self.assertEqual(autokey.wav_header(len(self.audio) - 44, 44100), self.audio[:44])
-
-    def test_15_cryptanalysis_recovers_keyword_and_audio(self):
-        ct = autokey.autokey_encrypt(b"topsecret", self.audio)
-        result = autokey.break_autokey(ct)
-        assert result is not None
-        keyword, plaintext, m, rate = result
-        self.assertEqual(keyword, b"topsecret")
-        self.assertEqual(plaintext, self.audio)
-
-    def test_16_cryptanalysis_fails_on_non_wav(self):
-        ct = autokey.autokey_encrypt(b"key", b"this is not a wav file at all, just text bytes here!!")
-        self.assertIsNone(autokey.break_autokey(ct))
-
+class TestAudioTools(unittest.TestCase):
     def test_17_downsample_shrinks_audio_but_keeps_it_usable(self):
         tone = audio_io.make_tone(seconds=2.0, rate=44100)      # ~176 KB of 44.1 kHz PCM
         small = audio_io.downsample_wav(tone, 8000)
@@ -125,10 +91,6 @@ class TestAutokey(unittest.TestCase):
         self.assertLess(len(small), len(tone) // 5)             # ~5.5x fewer bytes
         self.assertEqual(small[:4], b"RIFF")                    # standard WAV header kept
         self.assertEqual(audio_io.downsample_wav(small, 8000), small)   # no-op at/below target
-        # the autokey known-plaintext attack still applies to the smaller WAV
-        result = autokey.break_autokey(autokey.autokey_encrypt(b"pw", small))
-        self.assertIsNotNone(result)
-        self.assertEqual(result[3], 8000)                       # recovered at the 8 kHz rate
 
     def test_18_bleep_sections_edits_audio_in_place(self):
         tone = audio_io.make_tone(seconds=3.0, rate=8000)
@@ -141,25 +103,60 @@ class TestAutokey(unittest.TestCase):
         self.assertTrue((a == b).any())                         # only SECTIONS changed, not the whole clip
 
     def test_19_stt_resamples_to_16k_float_and_returns_text(self):
-        # Record & forge: the recorded WAV is resampled to mono 16 kHz float32 for Whisper,
-        # and the recognised text is returned stripped. (Whisper itself is stubbed; the real
-        # model needs a download and isn't unit-tested.)
+        # Record & forge: the recorded WAV is resampled to mono 16 kHz float32, cleaned up
+        # and handed to Whisper, and the recognised text is returned stripped. (Whisper
+        # itself is stubbed; the real model needs a download and isn't unit-tested.)
         import numpy as np
         import stt
         got = {}
 
-        class _FakeWhisper:
+        class _FakeWhisper:                                 # OpenAI-Whisper shape: returns a dict
             def transcribe(self, audio, **kw):
                 got["dtype"], got["size"] = audio.dtype, audio.size
                 return {"text": "  hello world  "}
 
-        stt._model = _FakeWhisper()
+        stt._model, stt._backend = _FakeWhisper(), "openai"
         try:
             self.assertEqual(stt.transcribe(audio_io.make_tone(seconds=1.0, rate=44100)), "hello world")
-            self.assertEqual(got["dtype"], np.float32)
-            self.assertGreater(got["size"], 0)
+            self.assertEqual(got["dtype"], np.float32)      # preprocessing keeps it float32 ...
+            self.assertGreater(got["size"], 0)              # ... and non-empty
         finally:
-            stt._model = None
+            stt._model, stt._backend = None, None
+
+    def test_20_stt_faster_whisper_backend_joins_segments(self):
+        # When the faster-whisper backend is active, transcribe() joins the yielded
+        # segments (its built-in VAD having dropped silence) into one stripped string.
+        import stt
+
+        class _Seg:
+            def __init__(self, text):
+                self.text = text
+
+        class _FakeFaster:                                  # faster-whisper shape: (segments, info)
+            def transcribe(self, audio, **kw):
+                return iter([_Seg(" hello "), _Seg(" world ")]), object()
+
+        stt._model, stt._backend = _FakeFaster(), "faster"
+        try:
+            self.assertEqual(stt.transcribe(audio_io.make_tone(seconds=1.0, rate=44100)), "hello world")
+        finally:
+            stt._model, stt._backend = None, None
+
+    def test_21_stt_preprocess_cleans_up_a_noisy_take(self):
+        # The noise front-end must (a) remove a DC / low-frequency offset and (b) bring a
+        # quiet take up to a usable loudness - the two things that made 'base' misread.
+        import numpy as np
+        import stt
+        rate = 16000
+        t = np.arange(rate) / rate
+        quiet = (0.02 * np.sin(2 * np.pi * 300 * t)).astype(np.float32)   # faint speech-band tone
+        noisy = quiet + np.float32(0.1)                                   # + a DC/low-freq offset
+        out = stt._preprocess(noisy, rate)
+        self.assertEqual(out.dtype, np.float32)
+        self.assertEqual(out.size, noisy.size)                           # length preserved
+        self.assertLess(abs(float(out.mean())), 0.05)                    # DC offset removed
+        self.assertLessEqual(float(np.max(np.abs(out))), 1.0 + 1e-6)     # never clips past full scale
+        self.assertGreater(float(np.sqrt(np.mean(out * out))), 0.05)     # quiet take made audible
 
 
 class TestStaleV1Data(unittest.TestCase):
