@@ -77,6 +77,27 @@ def downsample_wav(wav_bytes: bytes, target_rate: int = 8000) -> bytes:
     return pcm_to_wav(pcm.tobytes(), target_rate)
 
 
+def concat_wavs(wavs, target_rate: int = 16000) -> bytes:
+    """Join several WAV clips (any rate/channels) into one mono WAV at target_rate. Used to build
+    the MITM's rolling voice-reference from several captured messages: a longer, cleaner reference
+    makes a better clone. Each clip is mixed to mono and linearly resampled to target_rate (up or
+    down). Numpy only, so it also works in the packaged apps."""
+    out = []
+    for w in wavs:
+        arr, rate = wav_to_array(w)
+        x = (arr.mean(axis=1) if arr.ndim > 1 else arr).astype(np.float64)
+        if x.size == 0:
+            continue
+        if rate != target_rate:
+            n_new = max(1, int(round(x.size * target_rate / float(rate))))
+            x = np.interp(np.linspace(0, x.size - 1, n_new),
+                          np.linspace(0, x.size - 1, x.size), x)
+        out.append(np.clip(np.round(x), -32768, 32767).astype(np.int16))
+    if not out:
+        return pcm_to_wav(b"", target_rate)
+    return pcm_to_wav(np.concatenate(out).tobytes(), target_rate)
+
+
 def bleep_sections(wav_bytes: bytes, n_sections: int = 3, bleep_hz: float = 1000.0,
                    seconds: float = 0.6, volume: float = 0.22) -> bytes:
     """Replace a few evenly spaced sections of a recording with a short tone (a

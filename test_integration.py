@@ -433,6 +433,53 @@ class TestBroadcastScenarios(unittest.TestCase):
             net.request, factoring.factor_semiprime = orig_req, orig_fac
             bob.stop()
 
+    # --- rolling voice reference: more cracked messages -> longer clone sample ---
+    def test_28_voice_reference_accumulates_per_sender_and_caps(self):
+        import audio_io
+        mitm = mc.MitmChannel(port=free_udp_port(), log=quiet, broadcast_addr=LOOPBACK,
+                              data_root=self.tmp)
+        try:
+            self.assertEqual(mitm.reference_seconds("Alice"), 0.0)
+            self.assertIsNone(mitm.reference_for("Alice"))
+            self.assertAlmostEqual(mitm.add_voice_reference(
+                "Alice", audio_io.make_tone(seconds=2.0, rate=16000)), 2.0, places=1)
+            self.assertAlmostEqual(mitm.add_voice_reference(
+                "Alice", audio_io.make_tone(seconds=3.0, rate=16000)), 5.0, places=1)  # accumulates
+            self.assertAlmostEqual(audio_io.wav_info(mitm.reference_for("Alice"))["seconds"],
+                                   5.0, places=1)                       # concatenated into one clip
+            self.assertEqual(mitm.reference_seconds("Bob"), 0.0)        # senders are separate
+            total = mitm.add_voice_reference("Alice",                   # cap drops the oldest clips
+                                             audio_io.make_tone(seconds=mc.REF_MAX_SECONDS, rate=16000))
+            self.assertLessEqual(total, mc.REF_MAX_SECONDS + 0.5)
+        finally:
+            mitm.stop()
+
+    def test_29_forge_clones_from_the_accumulated_reference(self):
+        import audio_io
+        import voice_mimic
+        mitm = mc.MitmChannel(port=free_udp_port(), log=quiet, broadcast_addr=LOOPBACK,
+                              data_root=self.tmp)
+        try:
+            header = {"type": "voice", "mode": "full", "from": "Alice", "to": "Bob",
+                      "msg_id": "m", "timestamp": "t"}
+            icpt = mitm._add_intercept(header, [b"k", b"c", b"s"], ("1.2.3.4", 7000))
+            icpt.recovered_audio = audio_io.make_tone(seconds=1.0, rate=16000)   # single message
+            mitm.add_voice_reference("Alice", audio_io.make_tone(seconds=2.0, rate=16000))
+            mitm.add_voice_reference("Alice", audio_io.make_tone(seconds=3.0, rate=16000))
+            captured = {}
+            om, osf = voice_mimic.mimic, mitm._send_full_as_sender
+            voice_mimic.mimic = lambda text, reference_wav=None, **k: (
+                captured.__setitem__("ref", reference_wav), audio_io.make_tone(seconds=0.2))[1]
+            mitm._send_full_as_sender = lambda icpt, audio, **k: True
+            try:
+                mitm.forge_ai_voice(0, "hello there")
+            finally:
+                voice_mimic.mimic, mitm._send_full_as_sender = om, osf
+            # it cloned from the 5 s accumulated profile, not the 1 s single message
+            self.assertAlmostEqual(audio_io.wav_info(captured["ref"])["seconds"], 5.0, places=1)
+        finally:
+            mitm.stop()
+
     # --- the MITM factors the weak RSA and opens full mode -------------------
     def test_16_mitm_factors_rsa_and_decrypts_full(self):
         import crypto_layers as cl

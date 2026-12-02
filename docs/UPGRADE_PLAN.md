@@ -34,7 +34,7 @@ concrete crypto consequence (periodic rekeying) detailed in §3.2.1.
 | **Wi-Fi: scan → crack → connect** | ✅ Done — `wifi_access.py` (netsh scan/connect) + `wpa_crack.py` (WPA2 cracker, rules, hc22000) + MITM panel | None | — |
 | **Jam toggle + forge-as-sender** | ✅ Done — jam blocks real audio; factoring the sender's key signs forgeries AS the sender (receiver accepts VERIFIED) | None | — |
 | **Noise-robust STT** | ✅ Done — Whisper `small` + high-pass/denoise/normalize, faster-whisper backend | None | — |
-| **Voice mimic from the stream** | Zero-shot clone from recovered audio | Rolling reference from the live stream | Medium |
+| **Voice mimic from the stream** | ✅ Done — per-sender rolling voice profile (30 s) accumulated from every cracked message; clone uses it | None (stream feed hooks the same API in §3.2) | — |
 | **yafu quadratic sieve breaks RSA** | ✅ Already implemented | None | — |
 | **AI voice mimic of the sender** | ✅ Already implemented (XTTS v2) | None (minor streaming tweak) | — |
 
@@ -230,12 +230,14 @@ replaces the session entirely.
 4. ✅ **Jam toggle + forge** (§3.4) — done; jam blocks the receiver's real audio, and factoring the
    sender's 256-bit key lets the MITM sign the forgery AS the sender so the receiver accepts it as
    genuine (VERIFIED), not TAMPERED. New `factor_sender_key` + GUI button + `test_27`.
-5. **Voice mimic from the stream** (§3.6) — moderate, isolated to `voice_mimic.py`. **← next**
+5. ✅ **Voice mimic from the stream** (§3.6) — done; a per-sender rolling voice profile (30 s cap,
+   `audio_io.concat_wavs` + `mitm_core` buffer) is accumulated from every cracked message, and the
+   forge clones from it. `add_voice_reference()` is stream-agnostic, so §3.2 feeds frames into the
+   same profile. New `test_28`/`test_29` + `concat_wavs` test.
 6. **Live streaming** (§3.2) — the core rewrite, done last; the message-model features above are adapted
-   to the frame stream as part of this step.
+   to the frame stream as part of this step. **← next (the big one)**
 
-> Items 1–4 are complete. Item 5 is relatively self-contained and can land incrementally with the
-> existing message model. Item 6 is the pivot and should be scheduled with the most time and testing.
+> Items 1–5 are complete. Item 6 is the pivot and should be scheduled with the most time and testing.
 
 ---
 

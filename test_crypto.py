@@ -158,6 +158,18 @@ class TestAudioTools(unittest.TestCase):
         self.assertLessEqual(float(np.max(np.abs(out))), 1.0 + 1e-6)     # never clips past full scale
         self.assertGreater(float(np.sqrt(np.mean(out * out))), 0.05)     # quiet take made audible
 
+    def test_22_concat_wavs_joins_clips_to_one_mono_stream(self):
+        # The MITM's rolling voice reference concatenates captured clips (any rate) into one
+        # mono WAV so XTTS clones from a longer sample.
+        a = audio_io.make_tone(seconds=1.0, rate=16000)
+        b = audio_io.make_tone(seconds=2.0, rate=22050)
+        joined = audio_io.concat_wavs([a, b], target_rate=16000)
+        info = audio_io.wav_info(joined)
+        self.assertEqual(info["rate"], 16000)
+        self.assertEqual(info["channels"], 1)
+        self.assertAlmostEqual(info["seconds"], 3.0, places=1)           # durations add up
+        self.assertEqual(audio_io.wav_info(audio_io.concat_wavs([]))["frames"], 0)  # empty is safe
+
 
 class TestStaleV1Data(unittest.TestCase):
     """v1 (RSA-2048) and v2 (RSA-256) share ~/.cs401_voice. A leftover 2048-bit

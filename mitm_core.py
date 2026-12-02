@@ -9,7 +9,8 @@ What it can do:
   * SNIFF every full-mode message off the broadcast channel.
   * BREAK full mode by FACTORING the receiver's weak 256-bit RSA (yafu), which
     unwraps the DES+AES session keys and decrypts the recording - so it also
-    obtains a sample of the sender's voice.
+    obtains a sample of the sender's voice, accumulated into a rolling per-sender
+    voice profile (more cracked messages -> a longer, cleaner clone reference).
   * FORGE as the sender: a typed sentence spoken in a mimic of the sender's voice
     (voice_mimic.py), re-sealed in full mode. It must sign with its own key, so
     the receiver can play it but flags it TAMPERED (unless the sender's key is
@@ -38,6 +39,12 @@ import factoring
 import net
 import voice_mimic
 from peer_core import safe_name
+
+# Rolling voice-reference window per sender. XTTS clones zero-shot from a reference clip, and a
+# longer, cleaner reference clones better (~3 s is rough, 10-30 s is good). The MITM accumulates the
+# voice it recovers from every cracked message (and, once live streaming lands, from stream frames)
+# up to this many seconds, keeping the most recent.
+REF_MAX_SECONDS = 30.0
 
 
 @dataclass
@@ -76,6 +83,7 @@ class MitmChannel:
         self.receiver_ip = receiver_ip
         self.attacker_key = cl.load_or_create_identity(self.dir / "attacker_private_key.pem")
         self._sender_keys: dict[str, "RSA.RsaKey"] = {}   # sender name -> their FACTORED private key
+        self._voice_refs: dict[str, list[bytes]] = {}     # sender name -> rolling recovered-voice clips
         self.intercepts: list[Intercept] = []
         self.block_enabled = False          # "jam": corrupt real messages on the channel
         self._jammed: set[bytes] = set()     # message ids already being jammed
@@ -301,6 +309,41 @@ class MitmChannel:
         except ValueError:
             return RSA.construct((n, e, d, q, p))         # pycryptodome is picky about p vs q order
 
+    # ------------------------------------------------- rolling voice reference
+    def add_voice_reference(self, sender: str, audio: bytes) -> float:
+        """Add a clip of a sender's recovered voice to their rolling reference, dropping the oldest
+        while the total exceeds REF_MAX_SECONDS. Called for every cracked message (and later for live
+        stream frames). Returns the new total reference length in seconds."""
+        name = safe_name(sender)
+        clips = self._voice_refs.setdefault(name, [])
+        try:
+            if audio_io.wav_info(audio)["seconds"] <= 0:
+                return self.reference_seconds(name)
+        except Exception:
+            return self.reference_seconds(name)
+        clips.append(audio)
+        while len(clips) > 1 and self.reference_seconds(name) > REF_MAX_SECONDS:
+            clips.pop(0)                                   # drop the oldest; keep the most recent voice
+        return self.reference_seconds(name)
+
+    def reference_seconds(self, sender: str) -> float:
+        """Total seconds of a sender's accumulated voice reference (0 if none)."""
+        total = 0.0
+        for c in self._voice_refs.get(safe_name(sender), []):
+            try:
+                total += audio_io.wav_info(c)["seconds"]
+            except Exception:
+                pass
+        return total
+
+    def reference_for(self, sender: str) -> bytes | None:
+        """The sender's accumulated voice as one WAV (None if nothing captured yet). A single clip is
+        returned as-is; several are concatenated so XTTS clones from a longer, cleaner reference."""
+        clips = self._voice_refs.get(safe_name(sender))
+        if not clips:
+            return None
+        return clips[0] if len(clips) == 1 else audio_io.concat_wavs(clips)
+
     def _send_full_as_sender(self, icpt: "Intercept", audio: bytes, impersonate: bool = True) -> bool:
         """Seal `audio` as a full-mode message that CLAIMS to be from icpt's sender: wrapped with
         the receiver's REAL public key (so the receiver can unwrap and play it). It is signed with
@@ -333,10 +376,12 @@ class MitmChannel:
             raise RuntimeError("break this message first (Factor RSA-256 & decrypt) so the MITM "
                                "has a sample of the sender's voice to clone")
         engine = "Coqui XTTS v2 clone" if voice_mimic.xtts_available() else "pyttsx3 simulation"
-        self.log(f"Synthesising '{text[:40]}...' in a mimic of "
-                 f"'{icpt.header.get('from')}'s voice ({engine}) ...", "step")
+        sender = icpt.header.get("from", "")
+        reference = self.reference_for(sender) or icpt.recovered_audio
+        self.log(f"Synthesising '{text[:40]}...' in a mimic of '{sender}'s voice ({engine}), cloning "
+                 f"from {self.reference_seconds(sender):.1f}s of captured voice ...", "step")
         try:
-            fake = voice_mimic.mimic(text, reference_wav=icpt.recovered_audio,
+            fake = voice_mimic.mimic(text, reference_wav=reference,
                                      voice_index=voice_index, log=self.log)
             self.log(f"  Voice engine used: {voice_mimic.LAST_ENGINE}", "dim")
         except Exception as exc:
@@ -448,8 +493,11 @@ class MitmChannel:
         path.write_bytes(audio)
         icpt.recovered_audio = audio
         icpt.note = "FULL MODE BROKEN (RSA factored)"
+        secs = self.add_voice_reference(icpt.header.get("from", ""), audio)
         self.log(f"  Decrypted the full-mode voice and saved {path.name}. The 'unbreakable' "
                  f"DES+AES is wide open because its keys rode on a factorable 256-bit RSA.", "bad")
+        self.log(f"  Added it to '{icpt.header.get('from')}'s voice profile: {secs:.1f}s captured so "
+                 f"far - the more messages cracked, the better the voice clone.", "bad")
         return str(path)
 
     def factor_sender_key(self, index: int) -> str:

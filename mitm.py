@@ -577,10 +577,16 @@ class MitmApp(TkApp):
         self.log("Factoring the receiver's RSA-256 with yafu in the background - a 256-bit key "
                  "falls in seconds ...", "step")
         self.background(self.chan.break_rsa, icpt.index, busy=[self.break_rsa_btn],
-                        done=lambda path: (self._update_row(icpt), messagebox.showinfo(
-                            "Full mode BROKEN", f"Factored the RSA, recovered the DES+AES keys, and "
-                            f"decrypted the voice.\nSaved: {path}\n\nSelect the message and press "
-                            f"'\U0001f3a7 Listen in' to play the real decrypted voice.")))
+                        done=lambda path: self._rsa_broken(icpt, path))
+
+    def _rsa_broken(self, icpt, path):
+        self._update_row(icpt)
+        secs = self.chan.reference_seconds(icpt.header.get("from", "")) if self.chan else 0.0
+        messagebox.showinfo("Full mode BROKEN",
+            f"Factored the RSA, recovered the DES+AES keys, and decrypted the voice.\nSaved: {path}\n\n"
+            f"'{icpt.header.get('from')}'s voice profile now holds {secs:.1f}s of captured audio - crack "
+            f"more of their messages for a longer, cleaner clone.\n\nSelect the message and press "
+            f"'\U0001f3a7 Listen in' to play the real decrypted voice.")
 
     def break_sender_rsa(self):
         if not self._require_active():
