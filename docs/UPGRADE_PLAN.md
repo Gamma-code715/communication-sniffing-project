@@ -32,7 +32,7 @@ concrete crypto consequence (periodic rekeying) detailed in §3.2.1.
 | **Live streaming** (phone-call style) | Record-then-send message model | **Core rewrite** of audio, transport, crypto, GUIs | **High** |
 | **Remove autokey** | ✅ Done — autokey deleted; forge runs off the RSA break | None | — |
 | **Wi-Fi: scan → crack → connect** | ✅ Done — `wifi_access.py` (netsh scan/connect) + `wpa_crack.py` (WPA2 cracker, rules, hc22000) + MITM panel | None | — |
-| **Jam toggle + forge-as-sender** | Jam exists; forge exists | Wire a clean on/off toggle that swaps real→forged | Low–Medium |
+| **Jam toggle + forge-as-sender** | ✅ Done — jam blocks real audio; factoring the sender's key signs forgeries AS the sender (receiver accepts VERIFIED) | None | — |
 | **Noise-robust STT** | ✅ Done — Whisper `small` + high-pass/denoise/normalize, faster-whisper backend | None | — |
 | **Voice mimic from the stream** | Zero-shot clone from recovered audio | Rolling reference from the live stream | Medium |
 | **yafu quadratic sieve breaks RSA** | ✅ Already implemented | None | — |
@@ -227,12 +227,14 @@ replaces the session entirely.
 3. ✅ **Wi-Fi scan/crack/connect** (§3.3) — done; `wifi_access.py` (netsh scan/connect) + `wpa_crack.py`
    (WPA2 PMK/PTK/MIC cracker, mutation rules, sample-handshake generator, hashcat `.hc22000` export) +
    a Wi-Fi panel in `mitm.py`. 13 new tests.
-4. **Jam toggle + forge** (§3.4) — mostly wiring existing pieces. **← next**
-5. **Voice mimic from the stream** (§3.6) — moderate, isolated to `voice_mimic.py`.
+4. ✅ **Jam toggle + forge** (§3.4) — done; jam blocks the receiver's real audio, and factoring the
+   sender's 256-bit key lets the MITM sign the forgery AS the sender so the receiver accepts it as
+   genuine (VERIFIED), not TAMPERED. New `factor_sender_key` + GUI button + `test_27`.
+5. **Voice mimic from the stream** (§3.6) — moderate, isolated to `voice_mimic.py`. **← next**
 6. **Live streaming** (§3.2) — the core rewrite, done last; the message-model features above are adapted
    to the frame stream as part of this step.
 
-> Items 1–3 are complete. Items 4–5 are relatively self-contained and can land incrementally with the
+> Items 1–4 are complete. Item 5 is relatively self-contained and can land incrementally with the
 > existing message model. Item 6 is the pivot and should be scheduled with the most time and testing.
 
 ---

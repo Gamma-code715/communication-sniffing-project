@@ -37,6 +37,7 @@ import crypto_layers as cl
 import factoring
 import net
 import voice_mimic
+from peer_core import safe_name
 
 
 @dataclass
@@ -74,6 +75,7 @@ class MitmChannel:
         self.broadcast_addr = broadcast_addr
         self.receiver_ip = receiver_ip
         self.attacker_key = cl.load_or_create_identity(self.dir / "attacker_private_key.pem")
+        self._sender_keys: dict[str, "RSA.RsaKey"] = {}   # sender name -> their FACTORED private key
         self.intercepts: list[Intercept] = []
         self.block_enabled = False          # "jam": corrupt real messages on the channel
         self._jammed: set[bytes] = set()     # message ids already being jammed
@@ -272,31 +274,52 @@ class MitmChannel:
         return net.broadcast_frame(header, parts, port=self.port, addr=self.broadcast_addr,
                                    mid=mid, unicast=unicast, on_progress=self._on_send_progress)
 
-    def _fetch_receiver_pubkey(self):
-        """Fetch the receiver's public key over the TCP key-exchange port. Full-mode
-        forging, tampering and RSA-breaking all need it (to wrap keys / to factor)."""
-        if not self.receiver_ip:
-            raise RuntimeError("set the receiver's IP so the MITM can fetch its public key")
-        resp, parts = net.request(self.receiver_ip, net.DEFAULT_PEER_PORT,
-                                  {"type": "pubkey_request"}, timeout=15)
+    def _fetch_pubkey(self, ip: str):
+        """Fetch a peer's public key over the TCP key-exchange port (pubkey_request is open -
+        'public keys are public'). Used for the receiver (to wrap keys / to factor for reading)
+        and for the sender (to factor for impersonation)."""
+        if not ip:
+            raise RuntimeError("no IP to fetch a public key from")
+        resp, parts = net.request(ip, net.DEFAULT_PEER_PORT, {"type": "pubkey_request"}, timeout=15)
         if not parts:
-            raise RuntimeError(f"could not fetch the receiver's public key ({resp.get('type')})")
+            raise RuntimeError(f"could not fetch the public key from {ip} ({resp.get('type')})")
         return RSA.import_key(parts[0])
 
-    def _send_full_as_sender(self, icpt: "Intercept", audio: bytes) -> None:
-        """Seal `audio` as a full-mode message that CLAIMS to be from icpt's sender:
-        wrapped with the receiver's REAL public key (so the receiver can unwrap and
-        play it) but SIGNED with the MITM's OWN key (so the signature will not match
-        the sender's pinned key and the receiver flags it TAMPERED). Shared by the
-        full-mode forge (real recovered audio) and the tamper (audio with bleeps)."""
+    def _fetch_receiver_pubkey(self):
+        """The receiver's public key (full-mode forging/tampering wraps keys with it)."""
+        if not self.receiver_ip:
+            raise RuntimeError("set the receiver's IP so the MITM can fetch its public key")
+        return self._fetch_pubkey(self.receiver_ip)
+
+    def _factor_private(self, pub):
+        """Factor a 256-bit RSA public key into its private key (yafu native sieve, seconds)."""
+        n, e = int(pub.n), int(pub.e)
+        p, q = factoring.factor_semiprime(n)
+        d = inverse(e, (p - 1) * (q - 1))
+        try:
+            return RSA.construct((n, e, d, p, q))
+        except ValueError:
+            return RSA.construct((n, e, d, q, p))         # pycryptodome is picky about p vs q order
+
+    def _send_full_as_sender(self, icpt: "Intercept", audio: bytes, impersonate: bool = True) -> bool:
+        """Seal `audio` as a full-mode message that CLAIMS to be from icpt's sender: wrapped with
+        the receiver's REAL public key (so the receiver can unwrap and play it). It is signed with
+        the SENDER's FACTORED private key when we have it and `impersonate` is set - then the
+        receiver accepts it as genuine (VERIFIED). Otherwise it is signed with the MITM's OWN key,
+        so the signature will not match the sender's pinned key and the receiver flags it TAMPERED.
+        Returns True iff it was signed as the sender. Shared by the full-mode forge and the tamper."""
         receiver_pub = self._fetch_receiver_pubkey()
+        sender = safe_name(icpt.header.get("from", ""))
+        sign_key = self._sender_keys.get(sender) if impersonate else None
+        as_sender = sign_key is not None
         meta = {k: icpt.header.get(k) for k in cl.SIGNED_FIELDS}
         meta["msg_id"] = uuid.uuid4().hex
-        sealed = cl.seal(audio, meta, receiver_pub, self.attacker_key,
+        sealed = cl.seal(audio, meta, receiver_pub, sign_key or self.attacker_key,
                          log=lambda m, lvl="info": self.log("  [full] " + m, "dim"))
         header = {"type": "voice", "mode": "full", **meta, "digest": sealed.digest_hex,
                   "src_ip": icpt.src}          # claim to come from the sender's IP
         self._broadcast_own(header, [sealed.enc_keys, sealed.ciphertext, sealed.signature])
+        return as_sender
 
     def forge_ai_voice(self, index: int, text: str, voice_index: int = 0):
         """Mimic the sender's voice saying `text`, then send it as the sender (full mode).
@@ -322,10 +345,14 @@ class MitmChannel:
         path = self.dir / f"forged_ai_{index}.wav"
         path.write_bytes(fake)
         self.log(f"ACTIVE ATTACK: sending a forged full-mode message as '{icpt.header.get('from')}' "
-                 f"with the cloned voice, signed with the MITM's OWN key.", "bad")
-        self._send_full_as_sender(icpt, fake)
-        self.log("  The receiver plays the cloned voice, but the signature does not match the "
-                 "sender's pinned key, so it is flagged TAMPERED.", "warn")
+                 f"with the cloned voice.", "bad")
+        as_sender = self._send_full_as_sender(icpt, fake)
+        if as_sender:
+            self.log("  Signed with the SENDER's FACTORED key - the receiver verifies it against the "
+                     "pinned key and accepts it as genuine (VERIFIED). An undetectable forgery.", "bad")
+        else:
+            self.log("  Signed with the MITM's OWN key - the receiver plays it but flags it TAMPERED. "
+                     "Factor the sender's key to make it VERIFIED.", "warn")
         return str(path)
 
     def forge_full(self, index: int):
@@ -343,10 +370,15 @@ class MitmChannel:
             raise RuntimeError("break this full-mode message first (Factor RSA-256 & decrypt) "
                                "so the forgery carries the real recovered audio")
         self.log(f"ACTIVE ATTACK: forging a full-mode message as '{icpt.header.get('from')}' "
-                 f"with the RSA-broken audio, signed with the MITM's OWN key", "bad")
-        self._send_full_as_sender(icpt, icpt.recovered_audio)
-        self.log("  The receiver's pinned key for the sender will not match this signature, "
-                 "so it is flagged TAMPERED even though the audio is genuine.", "warn")
+                 f"with the RSA-broken audio", "bad")
+        as_sender = self._send_full_as_sender(icpt, icpt.recovered_audio)
+        if as_sender:
+            self.log("  Signed with the SENDER's FACTORED key: the receiver accepts the genuine audio "
+                     "as VERIFIED - a full impersonation.", "bad")
+        else:
+            self.log("  Signed with the MITM's OWN key, so it is flagged TAMPERED even though the audio "
+                     "is genuine: breaking confidentiality does not break authenticity - unless the "
+                     "sender's key is also factored.", "warn")
 
     def tamper_full(self, index: int, n_sections: int = 3) -> int:
         """Tamper with an intercepted FULL-mode message so the RECEIVER can hear what
@@ -370,7 +402,7 @@ class MitmChannel:
                  f"'{icpt.header.get('from')}'. The receiver can play it (hearing the bleeps where "
                  f"it was altered) but the MITM's signature does not match the sender's key, so it "
                  f"is flagged TAMPERED.", "bad")
-        self._send_full_as_sender(icpt, bleeped)
+        self._send_full_as_sender(icpt, bleeped, impersonate=False)   # tamper is always the detected demo
         return n_sections
 
     def replay(self, index: int):
@@ -405,15 +437,9 @@ class MitmChannel:
         if icpt.mode != "full":
             raise RuntimeError("a full-mode message is required to factor the RSA")
         pub = self._fetch_receiver_pubkey()
-        n, e = int(pub.n), int(pub.e)
-        self.log(f"Fetched the receiver's public key ({n.bit_length()}-bit modulus). Factoring it "
-                 f"with yafu (native sieve) - a 256-bit key falls in seconds ...", "step")
-        p, q = factoring.factor_semiprime(n)
-        d = inverse(e, (p - 1) * (q - 1))
-        try:
-            priv = RSA.construct((n, e, d, p, q))
-        except ValueError:
-            priv = RSA.construct((n, e, d, q, p))         # pycryptodome is picky about p vs q order
+        self.log(f"Fetched the receiver's public key ({int(pub.n).bit_length()}-bit modulus). Factoring "
+                 f"it with yafu (native sieve) - a 256-bit key falls in seconds ...", "step")
+        priv = self._factor_private(pub)
         self.log("  FACTORED the modulus into p and q and rebuilt the receiver's private key.", "bad")
         des_key, aes_key = cl.unwrap_keys(priv, icpt.parts[0])
         self.log(f"  Unwrapped the session keys:  DES={des_key.hex()}  AES={aes_key.hex()}", "bad")
@@ -425,3 +451,33 @@ class MitmChannel:
         self.log(f"  Decrypted the full-mode voice and saved {path.name}. The 'unbreakable' "
                  f"DES+AES is wide open because its keys rode on a factorable 256-bit RSA.", "bad")
         return str(path)
+
+    def factor_sender_key(self, index: int) -> str:
+        """Factor the SENDER's 256-bit RSA key to recover their PRIVATE key, so the MITM can
+        SIGN forgeries as the sender. The receiver then verifies against its pinned sender key
+        and accepts the forgery as GENUINE (VERIFIED), not merely plays it as TAMPERED.
+
+        This is the sharpest active attack and the counterpart to break_rsa: factoring the
+        RECEIVER's key buys *reading*; factoring the SENDER's key buys *impersonation*. The
+        sender's public key is fetched from its own key-exchange port (pubkey_request is open),
+        at the source IP of the intercepted message. Returns the sender's name."""
+        icpt = self.intercepts[index]
+        if icpt.mode != "full":
+            raise RuntimeError("a full-mode message is required to factor the sender's RSA")
+        sender = safe_name(icpt.header.get("from", ""))
+        ip = str(icpt.header.get("src_ip") or icpt.src or "").strip()
+        self.log(f"Fetching '{sender}'s public key from {ip} to factor it (impersonation attack) ...",
+                 "step")
+        pub = self._fetch_pubkey(ip)
+        self.log(f"  Got '{sender}'s {int(pub.n).bit_length()}-bit key. Factoring with yafu - a "
+                 f"256-bit key falls in seconds ...", "step")
+        priv = self._factor_private(pub)
+        self._sender_keys[sender] = priv
+        self.log(f"  FACTORED '{sender}'s key and rebuilt their PRIVATE key. Forgeries are now SIGNED "
+                 f"AS '{sender}', so the receiver accepts them as genuine (VERIFIED), not TAMPERED.",
+                 "bad")
+        return sender
+
+    def can_impersonate(self, sender: str) -> bool:
+        """True once the sender's private key has been factored (forgeries will VERIFY)."""
+        return safe_name(sender) in self._sender_keys

@@ -396,6 +396,43 @@ class TestBroadcastScenarios(unittest.TestCase):
             net.request = orig_req
             bob.stop()
 
+    # --- factoring the SENDER's key makes the forgery pass as VERIFIED --------
+    def test_27_factoring_sender_key_makes_forgery_verified(self):
+        import crypto_layers as cl
+        import factoring
+        import net
+        port = free_udp_port()
+        bob = self._peer("Bob", port, listen=True)
+        orig_req, orig_fac = net.request, factoring.factor_semiprime
+        try:
+            alice = self._peer("Alice", port)
+            bob.pin_contact("Alice", alice.public_key.export_key(), LOOPBACK, 0)
+            # the MITM fetches Alice's key from her IP (1.2.3.4) and Bob's from the receiver IP
+            net.request = lambda ip, p, hdr, **k: (
+                ({"type": "pubkey"}, [alice.public_key.export_key()]) if ip == "1.2.3.4"
+                else ({"type": "pubkey"}, [bob.public_key.export_key()]))
+            factoring.factor_semiprime = lambda n: tuple(sorted(
+                (int(alice.private_key.p), int(alice.private_key.q))))
+            meta = {"from": "Alice", "to": "Bob", "msg_id": "orig1", "timestamp": "t"}
+            sealed = cl.seal(self.voice, meta, bob.public_key, alice.private_key)
+            header = {"type": "voice", "mode": "full", **meta, "digest": sealed.digest_hex}
+            mitm = mc.MitmChannel(port=port, log=quiet, broadcast_addr=LOOPBACK,
+                                  data_root=self.tmp, receiver_ip=LOOPBACK)
+            icpt = mitm._add_intercept(header, [sealed.enc_keys, sealed.ciphertext, sealed.signature],
+                                       ("1.2.3.4", 7000))
+            icpt.recovered_audio = self.voice                    # as if RSA had been broken for the audio
+            self.assertFalse(mitm.can_impersonate("Alice"))
+            self.assertEqual(mitm.factor_sender_key(0), "Alice")  # fetch + factor Alice's key
+            self.assertTrue(mitm.can_impersonate("Alice"))
+            mitm.forge_full(0)                                    # now signed AS Alice
+            self.assertTrue(wait_until(lambda: bob.inbox))
+            msg = bob.inbox[-1]
+            self.assertEqual(msg.status, pc.STATUS_VERIFIED)     # accepted as genuine - undetectable
+            self.assertEqual(msg.audio, self.voice)
+        finally:
+            net.request, factoring.factor_semiprime = orig_req, orig_fac
+            bob.stop()
+
     # --- the MITM factors the weak RSA and opens full mode -------------------
     def test_16_mitm_factors_rsa_and_decrypts_full(self):
         import crypto_layers as cl

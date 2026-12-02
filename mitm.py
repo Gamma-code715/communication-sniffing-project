@@ -9,8 +9,10 @@ the route). It can:
   * BREAK full mode by factoring the receiver's weak 256-bit RSA (yafu), which
     decrypts the voice and yields a sample of the sender's voice,
   * FORGE a message - a typed sentence spoken in a mimic of the sender's voice,
-    re-sealed in full mode. It signs with its own key, so the receiver can play
-    it but the signature check flags it TAMPERED.
+    re-sealed in full mode. Signed with the MITM's own key it is flagged TAMPERED;
+    but if the MITM also FACTORS THE SENDER's 256-bit key it signs AS the sender,
+    and the receiver accepts the forgery as genuine (VERIFIED) - an undetectable
+    impersonation, and the point of the jam-and-forge active attack.
 """
 
 from __future__ import annotations
@@ -184,6 +186,11 @@ class MitmApp(TkApp):
         self.break_rsa_btn = ttk.Button(bf, text="\U0001f4a5 Factor RSA-256 & decrypt (full mode)",
                                         command=self.break_rsa_full)
         self.break_rsa_btn.grid(row=len(rows), column=0, columnspan=3, padx=(0, 6), pady=(2, 0), sticky="ew")
+        self.break_sender_btn = ttk.Button(bf, text="\U0001f3ad Factor SENDER's key → impersonate "
+                                           "(forgery passes as VERIFIED)", style="Danger.TButton",
+                                           command=self.break_sender_rsa)
+        self.break_sender_btn.grid(row=len(rows) + 1, column=0, columnspan=3, padx=(0, 6), pady=(2, 0),
+                                   sticky="ew")
         self.hex_box = tk.Text(body, height=6, font=("Consolas", 9), bg=CONSOLE_BG, fg=INK, relief="flat",
                                borderwidth=0, highlightthickness=1, highlightbackground=BORDER,
                                padx=px(self.root, 10), pady=px(self.root, 8))
@@ -355,7 +362,7 @@ class MitmApp(TkApp):
         active = self.attack_mode.get() == "active"
         state = (tk.NORMAL if active else tk.DISABLED)
         for btn in (self.forge_ai_btn, self.forge_full_btn, self.replay_btn, self.tamper_btn,
-                    self.rec_forge_btn, self.block_chk):
+                    self.rec_forge_btn, self.block_chk, self.break_sender_btn):
             btn.config(state=state)
         if not active:                          # blocking is an active attack; turn it off in Passive
             self.block_var.set(False)
@@ -574,6 +581,39 @@ class MitmApp(TkApp):
                             "Full mode BROKEN", f"Factored the RSA, recovered the DES+AES keys, and "
                             f"decrypted the voice.\nSaved: {path}\n\nSelect the message and press "
                             f"'\U0001f3a7 Listen in' to play the real decrypted voice.")))
+
+    def break_sender_rsa(self):
+        if not self._require_active():
+            return
+        icpt = self._selected()
+        if not icpt or not self.chan:
+            return
+        if icpt.mode != "full":
+            messagebox.showinfo("Factor sender's RSA", "Select a full-mode voice message to factor.")
+            return
+        sender = icpt.header.get("from", "?")
+        ip = str(icpt.header.get("src_ip") or icpt.src or "")
+        if not ip or ip == "?":
+            messagebox.showwarning("No sender IP", "This intercept has no source IP, so the MITM "
+                                   "cannot fetch the sender's public key to factor.")
+            return
+        if not messagebox.askyesno("Factor the SENDER's RSA-256", (
+            f"Factor '{sender}'s 256-bit RSA key (fetched from {ip}) to rebuild their PRIVATE key.\n\n"
+            f"After this, forgeries are SIGNED AS '{sender}', so the receiver accepts them as genuine "
+            f"(VERIFIED) instead of flagging them TAMPERED — an undetectable impersonation.\n\n"
+            f"Run yafu in the background?")):
+            return
+        self.log(f"Factoring '{sender}'s RSA-256 with yafu to forge their signature ...", "step")
+        self._mitm_begin_work(f"Fetching and factoring '{sender}'s RSA-256 ...")
+        self.background(self.chan.factor_sender_key, icpt.index, busy=[self.break_sender_btn],
+                        done=self._sender_factored, on_finally=self._mitm_end_work)
+
+    def _sender_factored(self, sender):
+        self.forge_label.config(text=f"Impersonation armed: forgeries are now signed as '{sender}' and "
+                                     f"the receiver accepts them as VERIFIED. Forge or Record & forge.")
+        messagebox.showinfo("Sender key factored", f"Rebuilt '{sender}'s private key. Forge AI voice / "
+                            f"Forge full-mode / Record & forge will now be accepted by the receiver as "
+                            f"genuine (VERIFIED), not TAMPERED.")
 
     # =============================================================== forging
     def _require_active(self) -> bool:
