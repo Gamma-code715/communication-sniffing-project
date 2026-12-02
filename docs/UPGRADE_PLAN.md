@@ -1,0 +1,188 @@
+# CS401 — Secure Voice Messaging: Upgrade Plan (v2 requirements)
+
+This document scopes the changes requested by the supervisor and in follow-up discussion, mapped to
+the current codebase. For each item it gives the goal, the files affected, a feasibility note, an
+implementation sketch, and a test plan. **No code has been changed yet** — this is a plan to agree
+on before implementation.
+
+---
+
+## 1. Context
+
+The current system is **message-based**: the Sender records a complete voice clip, encrypts the whole
+clip (full mode = DES + AES + RSA-256 key wrap + signature; plus a weak *autokey* mode), broadcasts it
+in chunks, and the Receiver reassembles then plays it. A Man-in-the-Middle (MITM) sniffs the shared
+channel (passively, or via ARP spoofing on broadcast-dropping Wi-Fi), factors the 256-bit RSA with a
+quadratic sieve (**yafu**) to decrypt, and can forge messages in the sender's cloned voice
+(**XTTS v2** + **Whisper**).
+
+The new requirements turn this into a **live, call-style** system with a more capable attacker, and
+simplify the crypto story by dropping the autokey mode.
+
+---
+
+## 2. Status at a glance
+
+| Requirement | Current state | Change needed | Risk/effort |
+|---|---|---|---|
+| **Live streaming** (phone-call style) | Record-then-send message model | **Core rewrite** of audio, transport, crypto, GUIs | **High** |
+| **Remove autokey** | Autokey mode present | Delete it (net simplification) | Low |
+| **Wi-Fi: scan → crack → connect** | Assumes already on the network | Re-add cracker + scan + stronger cracking | Medium |
+| **Jam toggle + forge-as-sender** | Jam exists; forge exists | Wire a clean on/off toggle that swaps real→forged | Low–Medium |
+| **Noise-robust STT** | Whisper `base` (noise-sensitive) | Bigger model + denoise/VAD, or replace | Low–Medium |
+| **Voice mimic from the stream** | Zero-shot clone from recovered audio | Rolling reference from the live stream | Medium |
+| **yafu quadratic sieve breaks RSA** | ✅ Already implemented | None | — |
+| **AI voice mimic of the sender** | ✅ Already implemented (XTTS v2) | None (minor streaming tweak) | — |
+
+---
+
+## 3. Work items
+
+### 3.1 Remove autokey  *(do this first — it unblocks the rest)*
+- **Goal:** drop the weak autokey mode; keep only the strong full mode.
+- **Files:** delete `autokey.py`; remove autokey branches in `peer_core.py`, `sender.py`, `receiver.py`,
+  `mitm_core.py`, `mitm.py`; drop autokey tests in `test_crypto.py` / `test_integration.py`.
+- **Why it helps:** the autokey cryptanalysis relied on the 44-byte WAV-header known-plaintext attack,
+  which **breaks under live streaming** (no per-message header). Removing autokey removes that snag, and
+  the only remaining break is RSA factoring (yafu), which survives streaming. Forgery is still caught —
+  the MITM must re-sign with its own key, so full mode flags it **TAMPERED**.
+- **Tests:** full-mode path passes end-to-end; no dangling autokey references; grep confirms removal.
+
+### 3.2 Live streaming — the central change
+- **Goal:** audio flows continuously like a phone call: capture a small frame (~20–40 ms) → encrypt →
+  send immediately → the Receiver plays it on arrival through a jitter buffer, tolerating lost frames.
+- **Files & changes:**
+  - `audio_io.py` — replace record-to-WAV / play-WAV with a **continuous input stream** (mic callback)
+    and a **jitter-buffered playback** that plays frames as they arrive and drops late ones.
+  - `net.py` — replace "reassemble all chunks or fail (20 s reaper)" with an **RTP-like** path: per-frame
+    **sequence number + timestamp**, play-or-drop, small jitter buffer; loss degrades the call, never
+    kills it.
+  - `crypto_layers.py`, `peer_core.py` — **session-key model** (as in SRTP): one RSA key exchange at call
+    setup establishes a symmetric **session key** (RSA still wraps it, so **yafu still breaks the call**);
+    each frame is then encrypted with **AES-CTR/GCM** under that key, authenticated by a **per-frame MAC**
+    or a periodic signature (per-frame RSA signing is far too slow).
+  - `sender.py`, `receiver.py` — GUIs become **Start call / End call** instead of Record / Send.
+  - `mitm_core.py`, `mitm.py` — intercept, decrypt, jam and forge operate on the live frame stream.
+- **Feasibility:** feasible, but it is the largest change and touches the core. Expect this to be the
+  bulk of the work.
+- **Tests:** end-to-end **latency** sub-second; **loss tolerance** (drop 5–20 % of frames, call continues);
+  **session crypto** (one RSA exchange → AES stream; MITM factoring the RSA recovers the session key and
+  decrypts the whole stream); **continuity** of a 60 s call; live forgery streamed in real time.
+
+### 3.3 Wi-Fi access — scan, crack, connect
+- **Goal:** the MITM is **not** pre-connected: scan networks, choose the hotspot, recover its password,
+  then connect (password entered manually is acceptable).
+- **Files:** restore `hotspot password cracking/wpa_crack.py`; add `wifi_access.py` (scan + optional
+  connect helpers); add a Wi-Fi panel to `mitm.py`.
+- **Implementation:**
+  - **Scan / choose** — `netsh wlan show networks mode=bssid` (native Windows) lists SSIDs; the panel
+    shows them and the user picks the target.
+  - **Crack (stronger than the demo list)** — ship a real wordlist (**rockyou**), add **mutation rules**
+    (capitalize, leet, append digits/years → e.g. `Summer2024!`), and **export the handshake to hashcat
+    `.hc22000`** so serious cracking can run on GPU; the built-in Python `PBKDF2→PTK→MIC` cracker handles
+    wordlist+rules for the live demo.
+  - **Connect** — user types the recovered password into Windows (or an optional `netsh wlan connect`).
+- **Feasibility caveat (unchanged):** **capturing** the 4-way handshake needs monitor mode + a deauth,
+  which Windows built-in Wi-Fi cannot do — capture is done out-of-band (Linux/Kali + a monitor-mode USB
+  adapter), or demonstrated with the sample-handshake generator. Scanning and connecting are fine on
+  Windows.
+- **Tests:** scan returns live SSIDs; generate handshakes for a dictionary word, a `word+digits`
+  password, and a random one — confirm the cracker finds the first two (with rules) and correctly fails
+  on the random; verify the `.hc22000` export loads in hashcat; connect to your own hotspot with the
+  recovered password and confirm a subnet IP.
+
+### 3.4 Jam toggle that swaps the real message for a forgery
+- **Goal:** one on/off control that **blocks the Receiver's real audio** and lets the MITM **forge as the
+  Sender**, so the Receiver sees/plays **only** the forgery.
+- **Files:** `mitm_core.py` (coordinate jam + forge), `arp_spoof.py` (drop-while-relaying), `mitm.py`
+  (the toggle + status).
+- **Implementation:**
+  - **ARP-spoof mode (clean):** the MITM is in the path — jam = **drop the Sender's voice frames** and
+    **send the MITM's forged frames** to the Receiver.
+  - **Broadcast mode:** flood garbage on the Sender's `msg_id` (corrupts the real one) **and** send the
+    forged message, which the MITM already shields from its own flood via `_own_mids`.
+  - **Live mode (strongest demo):** jam = stop relaying the Sender's live frames and **stream the
+    cloned-voice frames instead** → a seamless *forged live call*; toggle off → the Sender resumes.
+- **Tests:** toggle ON → the Receiver plays **only** the forged message; toggle OFF → the Sender's
+  message plays again.
+
+### 3.5 Noise-robust speech-to-text
+- **Goal:** the Record→text→forge path must transcribe correctly with background noise.
+- **Files:** `stt.py` (model + preprocessing); `requirements.txt`.
+- **Implementation:** upgrade Whisper `base` → **`faster-whisper` `small`/`medium`** (same accuracy as
+  Whisper but faster on CPU), and add **denoise (`noisereduce`/RNNoise) + high-pass + loudness
+  normalization + VAD** before transcription. Vosk is a lighter fallback if size matters.
+- **Tests:** record phrases at several noise levels; compute **word-error-rate** before vs after; A/B
+  `base` → `small` → `small+denoise`.
+
+### 3.6 Voice mimic — train on the sender, or clone from the live stream?
+- **Goal:** forge in the Sender's voice, ideally learning the voice from the intercepted call.
+- **Feasibility (the key question asked):**
+  - **On-the-fly *training* (fine-tune a TTS live during the call): not feasible** — training needs a GPU
+    and minutes-to-hours, not real time.
+  - **On-the-fly *cloning* (zero-shot from a reference captured live): feasible — essentially what the
+    project already does.** XTTS v2 is zero-shot: it clones from a few seconds of reference audio with
+    **no training**. Keep a **rolling reference buffer** of the Sender's voice captured from the live
+    stream and feed it to XTTS; quality rises with a cleaner/longer reference (3 s rough → 10–30 s good).
+  - **Higher-fidelity options:** offline **fine-tune** XTTS on a few minutes of collected Sender audio
+    (GPU, one-time), or **RVC** (real-time voice conversion) after a short *offline* training on the
+    target voice — i.e. "train once, then live," not "train live."
+- **Files:** `voice_mimic.py` (rolling reference from the stream); optional `rvc_convert.py` for the
+  high-fidelity mode.
+- **Recommendation:** default to **zero-shot cloning with a rolling stream reference** (feasible, no
+  training); offer offline fine-tune / RVC as an optional high-quality mode.
+- **Tests:** clone similarity (subjective + a speaker-similarity score) as reference length grows
+  (3/10/30 s); clone from a stream-captured reference; synthesis latency (matters for the live forgery).
+
+### 3.7 Already satisfied — confirm, don't rebuild
+- **yafu quadratic sieve breaks RSA:** `factoring.py` + `mitm_core.break_rsa` already factor the 256-bit
+  modulus and decrypt (tested: `test_16`, `test_factoring.py`). Keep RSA in the live design so yafu
+  always has a target.
+- **AI voice mimic:** `voice_mimic.py` (XTTS v2) already clones the Sender's voice (tested: `test_5`).
+
+---
+
+## 4. Constraints and caveats (for the report)
+
+1. **Wi-Fi handshake capture on Windows is not possible** with built-in adapters (no monitor mode / no
+   injection). Capture is out-of-band (Linux + adapter) or demonstrated with the generator; scanning and
+   connecting work natively.
+2. **Real-time on-the-fly model *training* is not feasible.** The feasible path is zero-shot cloning from
+   a rolling reference (no training).
+3. **Live streaming changes the cryptanalysis story:** the per-message WAV-header known-plaintext attack
+   disappears; removing autokey (§3.1) makes this a non-issue, leaving the RSA/yafu break as the demo.
+4. **Per-frame public-key crypto is infeasible;** live mode must use a session key (RSA wraps it once),
+   which is standard (SRTP) and preserves the yafu attack.
+
+---
+
+## 5. Suggested build order (lowest risk first)
+
+1. **Remove autokey** (§3.1) — simplifies everything and unblocks streaming.
+2. **Noise-robust STT** (§3.5) — isolated, low risk.
+3. **Wi-Fi scan/crack/connect** (§3.3) — additive module + panel.
+4. **Jam toggle + forge** (§3.4) — mostly wiring existing pieces.
+5. **Voice mimic from the stream** (§3.6) — moderate, isolated to `voice_mimic.py`.
+6. **Live streaming** (§3.2) — the core rewrite, done last; the message-model features above are adapted
+   to the frame stream as part of this step.
+
+> Items 1–5 are relatively self-contained and can land incrementally with the existing message model.
+> Item 6 is the pivot and should be scheduled with the most time and testing.
+
+---
+
+## 6. Consolidated test plan
+
+| Area | Key tests |
+|---|---|
+| Autokey removal | full-mode end-to-end passes; no autokey references remain |
+| Live streaming | sub-second latency; 5–20 % frame loss still plays; 60 s call continuity; session-key setup |
+| Crypto under streaming | one RSA exchange → AES stream; MITM factors RSA → recovers session key → decrypts stream |
+| Wi-Fi | scan lists SSIDs; crack finds weak/patterned but not random passwords; `.hc22000` export; connect gets IP |
+| Jam toggle | ON → Receiver gets only the forgery; OFF → Sender resumes |
+| STT | word-error-rate drops with denoise + bigger model across noise levels |
+| Voice mimic | similarity vs reference length; clone from stream reference; synthesis latency |
+| Regression | the ~52 existing tests (minus autokey) still pass; yafu factoring + forgery detection intact |
+
+> Academic use only. The weak link (256-bit RSA) and the attacker capabilities exist to be demonstrated
+> for the cryptanalysis component of the project.
