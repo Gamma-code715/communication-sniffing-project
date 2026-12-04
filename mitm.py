@@ -14,8 +14,11 @@ the route). It can:
     and the receiver accepts the forgery as genuine (VERIFIED) - an undetectable
     impersonation, and the point of the jam-and-forge active attack.
   * LISTEN to a LIVE call - capture the periodic rekeys, factor the RECEIVER's
-    256-bit key, and decrypt + play the live voice stream in real time (passive;
-    UPGRADE_PLAN 3.2 Phase B). Active jam/forge of the live call is Phase B2.
+    256-bit key, and decrypt + play the live voice stream (passive; 3.2 Phase B1).
+  * FORGE a LIVE call - also factor the SENDER's key, jam the real sender (ARP
+    in-path), and re-voice the sender's OWN decrypted words in a clone of their
+    voice, which the receiver accepts as VERIFIED (active; 3.2 Phase B2). It is a
+    delayed re-voicing (decrypt -> transcribe -> clone -> stream), not real-time.
 """
 
 from __future__ import annotations
@@ -270,6 +273,20 @@ class MitmApp(TkApp):
         self.listen_btn.pack(side="left")
         ttk.Button(cf, text="\U0001f3a7 Save decrypted call", command=self.save_call)\
             .pack(side="left", padx=(px(self.root, 6), 0))
+        cf2 = ttk.Frame(body)
+        cf2.pack(fill="x", pady=(px(self.root, 6), 0))
+        self.forge_live_btn = ttk.Button(cf2, text="\U0001f3ad Forge live call (re-voice the sender)",
+                                         style="Danger.TButton", command=self.forge_live)
+        self.forge_live_btn.pack(side="left")
+        self.stop_forge_btn = ttk.Button(cf2, text="Stop forging", command=self.stop_forging,
+                                         state="disabled")
+        self.stop_forge_btn.pack(side="left", padx=(px(self.root, 6), 0))
+        ttk.Label(body, style="Helper.TLabel", wraplength=px(self.root, 760), justify="left", text=(
+            "Active attack (ACTIVE mode): after listening, also factor the SENDER's key to jam the real "
+            "sender and stream their OWN words back in a clone of their voice - a DELAYED re-voicing "
+            "(decrypt -> transcribe -> clone -> stream, a few seconds behind), which the receiver "
+            "accepts as VERIFIED. Needs ARP-spoof running to silence the real sender.")
+            ).pack(anchor="w", pady=(px(self.root, 6), 0))
 
     def listen_call(self):
         if not self.chan:
@@ -309,11 +326,46 @@ class MitmApp(TkApp):
         self.log(f"Saved {n} decrypted live-call frames to {path}", "info")
         messagebox.showinfo("Saved", f"Wrote {n} frames of decrypted live-call audio to\n{path}")
 
+    def forge_live(self):
+        if not self._require_active():
+            return
+        if not self.chan or not self.chan.call.broken:
+            messagebox.showinfo("Listen first", "Factor the receiver's RSA & listen to the call first, "
+                                "so I can decrypt and re-voice it.")
+            return
+        sender_ip = self.arp_sender_ip.get().strip()      # for factoring the sender's key (ARP-scan)
+        if not messagebox.askyesno("Forge the live call", (
+            "Jam the real sender and stream a forgery in their voice, re-voicing their OWN words.\n\n"
+            "This also factors the SENDER's RSA-256 (to sign as them), turns on the call jam, and starts "
+            "a DELAYED re-voice pipeline (decrypt -> transcribe -> clone -> stream, a few seconds "
+            "behind). The receiver hears only the forgery, marked VERIFIED.\n\n"
+            "ARP-spoof must be running to actually silence the real sender. Proceed?")):
+            return
+        self._mitm_begin_work("Factoring the sender's key and starting the re-voice forge ...")
+        self.background(self.chan.start_forge_live, sender_ip, "",
+                        busy=[self.forge_live_btn], on_finally=self._mitm_end_work,
+                        done=self._forge_started)
+
+    def _forge_started(self, name):
+        self.stop_forge_btn.config(state="normal")
+        messagebox.showinfo("Forging live call", f"Now forging the live call as '{name}' - re-voicing "
+                            f"their words in a clone while the real sender is jammed. Press 'Stop "
+                            f"forging' to end.")
+
+    def stop_forging(self):
+        if self.chan:
+            self.chan.stop_forge_live()
+        self.stop_forge_btn.config(state="disabled")
+
     def _call_status_tick(self):
         if not self.chan:
             return
         s = self.chan.call.status()
-        if not s["live"]:
+        if self.chan.forging():
+            fg = self.chan._forger
+            txt = (f"● FORGING as '{s['sender']}' - re-voicing their words, real sender jammed. "
+                   f"{getattr(fg, 'clips', 0)} clip(s) streamed.")
+        elif not s["live"]:
             txt = "No live call detected on the channel."
         elif not s["broken"]:
             txt = (f"● LIVE call from '{s['sender']}' detected - epoch {s['epoch']}, "
@@ -438,7 +490,7 @@ class MitmApp(TkApp):
         active = self.attack_mode.get() == "active"
         state = (tk.NORMAL if active else tk.DISABLED)
         for btn in (self.forge_ai_btn, self.forge_full_btn, self.replay_btn, self.tamper_btn,
-                    self.rec_forge_btn, self.block_chk, self.break_sender_btn):
+                    self.rec_forge_btn, self.block_chk, self.break_sender_btn, self.forge_live_btn):
             btn.config(state=state)
         if not active:                          # blocking is an active attack; turn it off in Passive
             self.block_var.set(False)

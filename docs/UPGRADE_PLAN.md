@@ -29,7 +29,7 @@ concrete crypto consequence (periodic rekeying) detailed in §3.2.1.
 
 | Requirement | Current state | Change needed | Risk/effort |
 |---|---|---|---|
-| **Live streaming** (phone-call style) | ✅ Phase A + Phase B1 done — a secure live call (session keys + rekeying + CTR frames + jitter buffer), and the MITM PASSIVELY intercepts it (factor the receiver's key → decrypt the stream) | Phase B2: the MITM's ACTIVE attack on the live stream (jam + forge) | **High** (Phase B2 remains) |
+| **Live streaming** (phone-call style) | ✅ DONE (A + B1 + B2) — a secure live call (session keys + rekeying + CTR frames + jitter buffer); the MITM PASSIVELY intercepts it (factor the receiver's key → decrypt), and ACTIVELY forges it (factor the sender's key, jam the real sender, re-voice their words as a VERIFIED clone) | None | — |
 | **Remove autokey** | ✅ Done — autokey deleted; forge runs off the RSA break | None | — |
 | **Wi-Fi: scan → crack → connect** | ✅ Done — `wifi_access.py` (netsh scan/connect) + `wpa_crack.py` (WPA2 cracker, rules, hc22000) + MITM panel | None | — |
 | **Jam toggle + forge-as-sender** | ✅ Done — jam blocks real audio; factoring the sender's key signs forgeries AS the sender (receiver accepts VERIFIED) | None | — |
@@ -249,14 +249,15 @@ replaces the session entirely.
      decrypts + plays the live stream. A "Live call interception" panel in `mitm.py`, an optional
      `call_port` capture sink in `arp_spoof.py` (for a broadcast-dropping hotspot), and 4 tests. **←
      Phase B2 is next.**
-   - ⬜ **Phase B2 — active attack:** ARP-spoof in-path, drop the real sender's call frames (honour
-     `is_blocking` in the `arp_spoof` `call_port` branch), factor the SENDER's key (`factor_sender_key`)
-     to mint rekeys signed as the sender (`seal_rekey`) and stream cloned-voice frames (the rolling
-     voice profile + `voice_mimic`), so the receiver plays only the forged call and marks it VERIFIED.
-     All the parts exist; B2 wires them to the call port.
+   - ✅ **Phase B2 (done) — active attack:** the ARP-spoofer drops the real sender's call frames
+     (`call_is_blocking` in the `call_port` branch); the MITM factors the SENDER's key
+     (`factor_sender_key_ip`), a `CallForger` mints rekeys signed as the sender (`seal_rekey`) and
+     streams CTR frames, and a re-voice driver (`start_forge_live`/`_revoice_loop`/`_revoice_segment`)
+     decrypts the real call → STT → clones each segment in the sender's voice (the rolling voice
+     profile, seeded from the live call) → streams it, so the receiver hears only a VERIFIED forgery.
+     A "Forge live call" control in `mitm.py`; 3 tests. Honest delayed re-voicing, not real-time.
 
-> Items 1–5 and §3.2 Phase A + Phase B1 are complete. Only §3.2 Phase B2 (the MITM's active attack on
-> the live stream) remains.
+> Every plan item is complete: 1–5 and §3.2 (Phase A + B1 + B2). The whole upgrade is implemented.
 
 ---
 

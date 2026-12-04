@@ -176,6 +176,37 @@ class TestBroadcastScenarios(unittest.TestCase):
         sp._relay_one(mkother())                 # non-voice always relayed, even while blocking
         self.assertEqual(len(sent), 2)
 
+    @unittest.skipUnless(_HAS_SCAPY, "scapy not installed (optional; MITM ARP-spoof only)")
+    def test_30_arp_call_jam_drops_the_real_live_call(self):
+        # Phase B2: with the CALL jam on, the real sender's live-call frame is NOT relayed (so the
+        # receiver hears only the MITM's forgery) but IS still captured (the MITM keeps decrypting it
+        # to re-voice it). With the jam off, it is relayed normally.
+        import queue
+        import arp_spoof
+        import net
+        from scapy.all import Ether, IP, UDP, Raw
+        blocking = {"on": False}
+        sent, captured = [], []
+        sp = arp_spoof.ArpSpoofer("10.0.0.5", "10.0.0.9", 7000, on_payload=None,
+                                  call_port=net.CALL_PORT, on_call_payload=lambda d, s: captured.append(d),
+                                  call_is_blocking=lambda: blocking["on"])
+        sp._my_mac, sp._sender_mac, sp._receiver_mac = "aa", "11", "22"
+        sp._l2 = type("L2", (), {"send": lambda _s, p: sent.append(bytes(p))})()
+        sp._iq = queue.Queue()
+
+        def mkcall():
+            p = (Ether(src="33", dst="aa") / IP(src="10.0.0.5", dst="10.0.0.9") /
+                 UDP(sport=50000, dport=net.CALL_PORT) / Raw(load=b"CS4L" + bytes(20)))
+            return Ether(bytes(p))
+
+        sp._relay_one(mkcall())                  # jam off: relayed + captured
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(captured), 1)
+        blocking["on"] = True
+        sp._relay_one(mkcall())                  # jam on: NOT relayed, but still captured
+        self.assertEqual(len(sent), 1)           # unchanged -> real call dropped from the relay
+        self.assertEqual(len(captured), 2)       # still captured for the MITM to re-voice
+
     def test_24_sendto_retries_on_full_buffer_instead_of_dropping(self):
         # A long message (~700 chunks) overflows the UDP send buffer on slow Wi-Fi; the sender
         # must RETRY (backpressure), not swallow the OSError and drop the chunk - that silent

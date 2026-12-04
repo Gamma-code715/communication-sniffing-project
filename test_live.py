@@ -273,5 +273,53 @@ class TestCallInterceptor(unittest.TestCase):
         self.assertAlmostEqual(info["seconds"], 5 * audio_io.FRAME_MS / 1000.0, places=2)
 
 
+class TestCallForger(unittest.TestCase):
+    """Active attack (B2): the MITM streams a forged call signed with the sender's factored key, and a
+    receiver that has pinned the sender accepts it as genuine (VERIFIED)."""
+
+    def test_20_forged_call_is_accepted_as_the_sender(self):
+        tmp = tempfile.mkdtemp()
+        alice = _peer("Alice", tmp)
+        bob = _peer("Bob", tmp)
+        bob.pin_contact("Alice", alice.public_key.export_key(), "127.0.0.1", 5001)
+        # alice.private_key stands in for the key the MITM would FACTOR; forge a call as Alice to Bob.
+        cf = mc.CallForger("Alice", alice.private_key, bob.public_key, log=QUIET)
+        cf._sender.close()
+        captured = []
+        cf._sender = type("FakeSender", (), {"send": lambda _s, p, unicast=(): captured.append(p),
+                                             "close": lambda _s: None})()
+        cf._roll_epoch()                                      # one signed-as-Alice rekey
+        cf.stream_clip(audio_io.make_tone(seconds=0.2, rate=16000))   # a few forged audio frames
+        self.assertGreater(len(captured), 1)
+        rx = L.CallReceiver(bob, autoplay=False)              # Bob has Alice pinned
+        for payload in captured:
+            rx._on_datagram(payload, ("x", 1))
+        self.assertEqual(rx.sender_name, "Alice")            # accepted as genuine
+        self.assertEqual(rx.bad, 0)
+        self.assertGreater(len(rx.player._buf), 0)           # forged frames decoded + buffered
+
+
+class TestRevoiceDriver(unittest.TestCase):
+    """The re-voice segment: decrypted audio -> STT -> clone -> stream. STT/clone stubbed (no models)."""
+
+    def test_21_revoice_segment_transcribes_clones_and_streams(self):
+        import stt
+        import voice_mimic
+        tmp = tempfile.mkdtemp()
+        chan = mc.MitmChannel(port=0, data_root=tmp, log=QUIET, broadcast_addr="127.0.0.1",
+                              receiver_ip="127.0.0.1", call_autoplay=False)
+        clips = []
+        chan._forger = type("FakeForger", (), {"sender_name": "Alice",
+                                               "stream_clip": lambda _s, wav: clips.append(wav)})()
+        o1, o2 = stt.transcribe, voice_mimic.mimic
+        stt.transcribe = lambda wav: "hello bob"
+        voice_mimic.mimic = lambda text, reference_wav=None, **k: audio_io.make_tone(seconds=0.1, rate=16000)
+        try:
+            chan._revoice_segment(bytes(audio_io.FRAME_BYTES * 10))   # a chunk of "decrypted" audio
+        finally:
+            stt.transcribe, voice_mimic.mimic = o1, o2
+        self.assertEqual(len(clips), 1)                       # transcribed -> cloned -> streamed once
+
+
 if __name__ == "__main__":
     unittest.main()
