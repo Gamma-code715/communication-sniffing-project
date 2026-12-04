@@ -29,7 +29,7 @@ concrete crypto consequence (periodic rekeying) detailed in §3.2.1.
 
 | Requirement | Current state | Change needed | Risk/effort |
 |---|---|---|---|
-| **Live streaming** (phone-call style) | Record-then-send message model | **Core rewrite** of audio, transport, crypto, GUIs | **High** |
+| **Live streaming** (phone-call style) | ✅ Phase A done — a secure live call added alongside the message model (session keys + rekeying + CTR frames + jitter buffer) | Phase B: the MITM on the live stream | **High** (Phase B remains) |
 | **Remove autokey** | ✅ Done — autokey deleted; forge runs off the RSA break | None | — |
 | **Wi-Fi: scan → crack → connect** | ✅ Done — `wifi_access.py` (netsh scan/connect) + `wpa_crack.py` (WPA2 cracker, rules, hc22000) + MITM panel | None | — |
 | **Jam toggle + forge-as-sender** | ✅ Done — jam blocks real audio; factoring the sender's key signs forgeries AS the sender (receiver accepts VERIFIED) | None | — |
@@ -234,10 +234,20 @@ replaces the session entirely.
    `audio_io.concat_wavs` + `mitm_core` buffer) is accumulated from every cracked message, and the
    forge clones from it. `add_voice_reference()` is stream-agnostic, so §3.2 feeds frames into the
    same profile. New `test_28`/`test_29` + `concat_wavs` test.
-6. **Live streaming** (§3.2) — the core rewrite, done last; the message-model features above are adapted
-   to the frame stream as part of this step. **← next (the big one)**
+6. **Live streaming** (§3.2) — the core change. Done in two phases, added ALONGSIDE the message model
+   (not replacing it), so every earlier feature and its tests keep working.
+   - ✅ **Phase A (done):** a secure live call, Sender↔Receiver, no MITM. New `live_call.py`
+     (`CallSender`/`CallReceiver`), session-key crypto in `crypto_layers` (`seal_rekey`/`open_rekey`,
+     `encrypt_frame`/`decrypt_frame` — DES+AES CTR + per-frame HMAC), a per-frame UDP path on
+     `net.CALL_PORT` (7001), `MicStream`/`JitterPlayer` in `audio_io`, and a "Live call" section in
+     both GUIs. Periodic signed rekeying with rolling epochs; jitter buffer tolerates loss. 14 tests
+     in `test_live.py`. **← Phase B is next.**
+   - ⬜ **Phase B:** the MITM on the live stream — a `DatagramListener` on `CALL_PORT` that captures a
+     rekey, factors the receiver key to decrypt (passive), or factors the sender key to mint rekeys +
+     stream cloned-voice frames while dropping the real sender (active jam+forge). Reuses the existing
+     factoring / impersonation / voice-profile code.
 
-> Items 1–5 are complete. Item 6 is the pivot and should be scheduled with the most time and testing.
+> Items 1–5 and §3.2 Phase A are complete. Only §3.2 Phase B (the MITM on the live stream) remains.
 
 ---
 

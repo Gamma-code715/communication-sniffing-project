@@ -18,6 +18,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 import audio_io
+import live_call
 import net
 from crypto_layers import DATA_HOME
 from gui_common import (MUTED, RECEIVER_ACCENT, STATUS_COLORS, TkApp, labeled_entry, px,
@@ -31,6 +32,7 @@ class ReceiverApp(TkApp):
     def __init__(self, root, name: str, port: int):
         super().__init__(root, "[RX] Receiver — Secure Voice", RECEIVER_ACCENT)
         self.node: PeerNode | None = None
+        self.call_rx: live_call.CallReceiver | None = None
         self.msg_by_iid = {}
         self.build_header("Receiver", "Step 1: type your name and press Start listening.",
                           "offline", code="RX")
@@ -43,8 +45,8 @@ class ReceiverApp(TkApp):
         main = ttk.Frame(self.scroll_host(), padding=(pad, px(self.root, 12)), style="Page.TFrame")
         main.pack(fill="both", expand=True)
         main.columnconfigure(0, weight=1)
-        main.rowconfigure(2, weight=2)
-        main.rowconfigure(3, weight=1)
+        main.rowconfigure(3, weight=2)
+        main.rowconfigure(4, weight=1)
 
         # ---- Identity
         wrap, body = self.section(main, "Identity",
@@ -76,9 +78,18 @@ class ReceiverApp(TkApp):
         self.forget_btn = ttk.Button(body, text="Forget", command=self.forget_contact, state=tk.DISABLED)
         self.forget_btn.grid(row=0, column=1, sticky="n", padx=(px(self.root, 8), 0))
 
+        # ---- Live call
+        wrap, body = self.section(main, "Live call",
+                                  "A phone-call-style stream plays here when a trusted sender starts a "
+                                  "call. Each epoch's session keys are signature-verified; lost frames "
+                                  "are skipped, never fatal.")
+        wrap.grid(row=2, column=0, sticky="ew", pady=(0, gap))
+        self.call_banner = self.make_banner(body, "No live call. Listening on the call channel.")
+        self.call_banner.pack(fill="x")
+
         # ---- Inbox
         wrap, body = self.section(main, "Inbox")
-        wrap.grid(row=2, column=0, sticky="nsew", pady=(0, gap))
+        wrap.grid(row=3, column=0, sticky="nsew", pady=(0, gap))
         body.columnconfigure(0, weight=1)
         body.rowconfigure(1, weight=1)
         self.banner = self.make_banner(body, "Nothing received yet.")
@@ -109,7 +120,7 @@ class ReceiverApp(TkApp):
 
         # ---- Log
         wrap, body = self.section(main, "Decryption log")
-        wrap.grid(row=3, column=0, sticky="nsew")
+        wrap.grid(row=4, column=0, sticky="nsew")
         self.build_log(body, height=6).pack(fill="both", expand=True)
 
     # ============================================================= identity
@@ -127,6 +138,11 @@ class ReceiverApp(TkApp):
                                  approve_contact=self._approve_sender)
             self.node.start()
             self.node.channel.on_progress = self._recv_progress   # show incoming-message reassembly
+            try:
+                self.call_rx = live_call.CallReceiver(self.node)
+                self.call_rx.start()
+            except Exception as exc:                               # call channel optional; never block
+                self.log(f"Live-call channel unavailable: {exc}", "warn")
         except OSError as exc:
             self.node = None
             messagebox.showerror("Cannot listen", f"Port {port} is not available:\n{exc}")
@@ -146,6 +162,18 @@ class ReceiverApp(TkApp):
             w.config(state=tk.DISABLED)
         self.forget_btn.config(state=tk.NORMAL)
         self._refresh_contacts()
+        self._call_tick()
+
+    def _call_tick(self):
+        rx = self.call_rx
+        if rx and rx.active:
+            s = rx.status()
+            self.call_banner.config(
+                bg=STATUS_COLORS.get(STATUS_VERIFIED, MUTED), fg="#0A0E14",
+                text=f"● LIVE call from '{s['sender']}' - VERIFIED (epoch {s['epoch']}).  "
+                     f"{s['played']} frames played, {s['lost']} lost.")
+        if self.node:
+            self.root.after(500, self._call_tick)
 
     def _recv_progress(self, mid, received, total):
         """Called from the listener thread as a message reassembles; show a receive meter.

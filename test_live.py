@@ -1,0 +1,206 @@
+"""Tests for the live-call path (UPGRADE_PLAN 3.2, Phase A): session-key crypto, the per-frame
+CTR + MAC, the datagram transport, the jitter buffer, and the CallReceiver's verify/decrypt/rekey
+logic. All device-free - synthetic PCM, no microphone or speaker, sockets only on loopback.
+"""
+import tempfile
+import time
+import unittest
+
+import audio_io
+import crypto_layers as cl
+import live_call as L
+import net
+from peer_core import PeerNode
+
+QUIET = lambda *a, **k: None
+PCM = (bytes(range(256)) * 4)[:audio_io.FRAME_BYTES]         # one deterministic 960-byte frame
+
+
+def _peer(name, tmp):
+    return PeerNode(name, 0, data_root=tmp, log=QUIET)
+
+
+def _audio_dg(des, aes, mac, epoch, seq, pcm=PCM):
+    return L.pack_voice(L.TYPE_AUDIO, epoch, seq, cl.encrypt_frame(des, aes, mac, epoch, seq, pcm))
+
+
+class TestSessionCrypto(unittest.TestCase):
+    def setUp(self):
+        self.rx = cl.generate_rsa_keypair()
+        self.tx = cl.generate_rsa_keypair()
+
+    def test_1_rekey_round_trip(self):
+        des, aes = cl.new_session_keys()
+        wrapped, sig = cl.seal_rekey(self.rx.publickey(), self.tx, des, aes, 5)
+        d2, a2, mac = cl.open_rekey(self.rx, self.tx.publickey(), wrapped, sig, 5)
+        self.assertEqual((d2, a2), (des, aes))
+        self.assertEqual(mac, cl.derive_mac_key(des, aes))
+
+    def test_2_rekey_bad_signature_rejected(self):
+        des, aes = cl.new_session_keys()
+        wrapped, sig = cl.seal_rekey(self.rx.publickey(), self.tx, des, aes, 1)
+        other = cl.generate_rsa_keypair().publickey()
+        self.assertRaises(ValueError, cl.open_rekey, self.rx, other, wrapped, sig, 1)
+        # a changed epoch also breaks the signature (it is signed over epoch||wrapped)
+        self.assertRaises(ValueError, cl.open_rekey, self.rx, self.tx.publickey(), wrapped, sig, 2)
+
+    def test_3_frame_round_trip_and_independence(self):
+        des, aes = cl.new_session_keys()
+        mac = cl.derive_mac_key(des, aes)
+        f10 = cl.encrypt_frame(des, aes, mac, 1, 10, PCM)
+        f11 = cl.encrypt_frame(des, aes, mac, 1, 11, PCM)
+        # frame 11 decrypts with no sight of frame 10 (CTR = loss-tolerant)
+        self.assertEqual(cl.decrypt_frame(des, aes, mac, 1, 11, f11), PCM)
+        self.assertEqual(cl.decrypt_frame(des, aes, mac, 1, 10, f10), PCM)
+        self.assertNotEqual(f10[8:-16], PCM)                 # body is actually encrypted
+
+    def test_4_tamper_and_wrong_context_rejected(self):
+        des, aes = cl.new_session_keys()
+        mac = cl.derive_mac_key(des, aes)
+        f = cl.encrypt_frame(des, aes, mac, 1, 7, PCM)
+        self.assertRaises(ValueError, cl.decrypt_frame, des, aes, mac, 1, 8, f)     # wrong seq
+        self.assertRaises(ValueError, cl.decrypt_frame, des, aes, mac, 2, 7, f)     # wrong epoch
+        bad = bytearray(f); bad[12] ^= 1
+        self.assertRaises(ValueError, cl.decrypt_frame, des, aes, mac, 1, 7, bytes(bad))  # tampered
+
+
+class TestTransport(unittest.TestCase):
+    def test_5_pack_parse_round_trip(self):
+        dg = L.pack_voice(L.TYPE_AUDIO, 3, 99, b"body-bytes")
+        self.assertEqual(L.parse_voice(dg), (L.TYPE_AUDIO, 3, 99, b"body-bytes"))
+        self.assertIsNone(L.parse_voice(b"not-ours"))
+
+    def test_6_datagram_loopback_delivery(self):
+        got = []
+        lis = net.DatagramListener(port=0, on_datagram=lambda p, a: got.append(p))
+        lis.start()
+        t = time.time()
+        while lis.port == 0 and time.time() - t < 2:
+            time.sleep(0.01)
+        net.send_datagram(b"frame-xyz", port=lis.port, unicast=["127.0.0.1"])
+        t = time.time()
+        while not got and time.time() - t < 2:
+            time.sleep(0.01)
+        lis.stop()
+        self.assertEqual(got[:1], [b"frame-xyz"])
+
+
+class TestJitterBuffer(unittest.TestCase):
+    def _frame(self, n):
+        return bytes([(n + 1) & 0xff]) * audio_io.FRAME_BYTES    # non-zero so it != silence
+
+    def test_7_plays_in_order_gap_is_silence(self):
+        jp = audio_io.JitterPlayer()
+        for s in (0, 1, 3, 4):                                   # seq 2 is lost
+            jp.push(s, self._frame(s))
+        out = [jp._next_block() for _ in range(5)]
+        decoded = [b[0] - 1 if b != jp._silence else "sil" for b in out]
+        self.assertEqual(decoded, [0, 1, "sil", 3, 4])
+        self.assertEqual((jp.played, jp.lost), (4, 1))
+
+    def test_8_late_frame_before_cursor_is_dropped(self):
+        jp = audio_io.JitterPlayer()
+        jp.push(5, self._frame(5))
+        jp._next_block()                                         # plays 5, cursor -> 6
+        jp.push(5, self._frame(5))                               # too late
+        self.assertEqual(jp._buf, {})
+
+    def test_9_loss_tolerance_20_percent(self):
+        des, aes = cl.new_session_keys()
+        mac = cl.derive_mac_key(des, aes)
+        jp = audio_io.JitterPlayer()
+        import random
+        rnd = random.Random(42)
+        delivered = 0
+        for seq in range(100):
+            frame = cl.encrypt_frame(des, aes, mac, 1, seq, self._frame(seq % 200))
+            if rnd.random() < 0.20:
+                continue                                         # dropped in transit
+            jp.push(seq, cl.decrypt_frame(des, aes, mac, 1, seq, frame))
+            delivered += 1
+        for _ in range(100):
+            jp._next_block()
+        self.assertEqual(jp.played, delivered)                   # every delivered frame decoded + played
+        self.assertEqual(jp.played + jp.lost, 100)               # gaps counted, call never stalled
+
+
+class TestCallReceiver(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.alice = _peer("Alice", self.tmp)
+        self.bob = _peer("Bob", self.tmp)
+        self.mal = _peer("Mallory", self.tmp)
+        self.bob.pin_contact("Alice", self.alice.public_key.export_key(), "127.0.0.1", 5001)
+        self.rx = L.CallReceiver(self.bob, autoplay=False)
+
+    def _rekey_dg(self, epoch, des, aes, signer=None, name="Alice"):
+        signer = signer or self.alice
+        w, s = cl.seal_rekey(self.bob.public_key, signer.private_key, des, aes, epoch)
+        return L.pack_voice(L.TYPE_REKEY, epoch, 0, L.pack_rekey_body(w, s, name))
+
+    def test_10_verified_call_decodes(self):
+        des, aes = cl.new_session_keys()
+        mac = cl.derive_mac_key(des, aes)
+        self.rx._on_datagram(self._rekey_dg(1, des, aes), ("x", 1))
+        for seq in range(5):
+            self.rx._on_datagram(_audio_dg(des, aes, mac, 1, seq), ("x", 1))
+        self.assertEqual(self.rx.sender_name, "Alice")
+        self.assertEqual(self.rx.epoch, 1)
+        self.assertTrue(all(self.rx.player._next_block() == PCM for _ in range(5)))
+        self.assertEqual(self.rx.bad, 0)
+
+    def test_11_audio_before_rekey_waits(self):
+        des, aes = cl.new_session_keys()
+        mac = cl.derive_mac_key(des, aes)
+        self.rx._on_datagram(_audio_dg(des, aes, mac, 1, 0), ("x", 1))   # keys not yet received
+        self.assertEqual(self.rx.waiting, 1)
+        self.assertFalse(self.rx.active)
+
+    def test_12_unpinned_and_forged_rekeys_rejected(self):
+        des, aes = cl.new_session_keys()
+        self.rx._on_datagram(self._rekey_dg(1, des, aes, signer=self.mal, name="Mallory"), ("x", 1))
+        self.assertNotIn(1, self.rx._keys)                       # unpinned sender
+        self.rx._on_datagram(self._rekey_dg(2, des, aes, signer=self.mal, name="Alice"), ("x", 1))
+        self.assertNotIn(2, self.rx._keys)                       # claims Alice, signed by Mallory
+
+    def test_13_rekey_rolls_epoch_keeps_two(self):
+        d1, a1 = cl.new_session_keys(); m1 = cl.derive_mac_key(d1, a1)
+        d2, a2 = cl.new_session_keys(); m2 = cl.derive_mac_key(d2, a2)
+        d3, a3 = cl.new_session_keys(); m3 = cl.derive_mac_key(d3, a3)
+        for e, (d, a) in enumerate([(d1, a1), (d2, a2), (d3, a3)], start=1):
+            self.rx._on_datagram(self._rekey_dg(e, d, a), ("x", 1))
+        self.assertEqual(sorted(self.rx._keys), [2, 3])          # only the two newest epochs kept
+        # a frame from the still-held epoch 2 decodes
+        self.rx._on_datagram(_audio_dg(d2, a2, m2, 2, 0), ("x", 1))
+        self.assertEqual(self.rx.player._next_block(), PCM)
+        self.assertEqual(self.rx.bad, 0)
+
+    def test_15_second_call_after_high_epochs_still_plays(self):
+        # A first call climbs to epochs {2,3}; a NEW call resets the epoch to 1. Its keys must be
+        # kept (prune by arrival order, not by epoch number) or the second call is dead air.
+        for e in (1, 2, 3):
+            d, a = cl.new_session_keys()
+            self.rx._on_datagram(self._rekey_dg(e, d, a), ("x", 1))
+        d, a = cl.new_session_keys(); m = cl.derive_mac_key(d, a)   # the second call, epoch 1 again
+        self.rx._on_datagram(self._rekey_dg(1, d, a), ("x", 1))
+        self.assertIn(1, self.rx._keys)                            # not pruned despite being "lower"
+        self.rx._on_datagram(_audio_dg(d, a, m, 1, 500), ("x", 1))
+        self.assertEqual(self.rx.waiting, 0)                       # decoded, not left waiting
+        self.assertEqual(self.rx.epoch, 1)                         # banner tracks the current call
+        self.assertIn(500, self.rx.player._buf)
+
+
+class TestLatency(unittest.TestCase):
+    def test_14_one_frame_under_50ms(self):
+        des, aes = cl.new_session_keys()
+        mac = cl.derive_mac_key(des, aes)
+        t0 = time.perf_counter()
+        dg = _audio_dg(des, aes, mac, 1, 1)
+        ftype, epoch, seq, body = L.parse_voice(dg)
+        out = cl.decrypt_frame(des, aes, mac, epoch, seq, body)
+        self.assertEqual(out, PCM)
+        self.assertLess(time.perf_counter() - t0, 0.05)
+
+
+if __name__ == "__main__":
+    unittest.main()

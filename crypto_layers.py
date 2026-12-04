@@ -27,6 +27,8 @@ Receiver order is the reverse: verify signature -> RSA -> AES -> DES.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import time
 from dataclasses import dataclass, field
@@ -286,3 +288,91 @@ def open_sealed(msg: SealedMessage, receiver_private_key, sender_public_key,
         log(f"Decryption failed: {error}", "bad")
 
     return OpenResult(sig_ok, audio, error, digest.hexdigest(), stats)
+
+
+# ---------------------------------------------------------------------------
+# Live-call streaming (SRTP-style). RSA transports per-session DES+AES keys once
+# and re-sends them periodically (rekeying); every audio frame is then DES+AES in
+# CTR under those keys - each frame independently decryptable despite loss - and
+# authenticated by a fast per-frame HMAC (per-frame RSA signing is far too slow).
+# See docs/UPGRADE_PLAN.md 3.2. The message functions above are unchanged.
+# ---------------------------------------------------------------------------
+SESSION_MAC_BYTES = 16        # truncated HMAC-SHA256 tag carried on every frame
+FRAME_NONCE_BYTES = 8         # random per frame; seeds the DES (4 B) and AES (8 B) CTR counters
+
+
+def new_session_keys():
+    """Fresh random DES (8 B) and AES (16 B) session keys for one call/epoch. The DES key is
+    validated so a (vanishingly rare) weak key can never crash the cipher mid-call."""
+    while True:
+        des_key = get_random_bytes(DES_KEY_SIZE)
+        try:
+            DES.new(des_key, DES.MODE_ECB)            # rejects DES weak/semi-weak keys
+            return des_key, get_random_bytes(AES_KEY_SIZE)
+        except ValueError:
+            continue
+
+
+def derive_mac_key(des_key: bytes, aes_key: bytes) -> bytes:
+    """A per-frame MAC key bound to the session keys, so it rides the same signed rekey block."""
+    return hashlib.sha256(des_key + aes_key + b"cs401mac").digest()[:SESSION_MAC_BYTES]
+
+
+def des_ctr(key: bytes, nonce: bytes, data: bytes) -> bytes:
+    """DES-CTR (a stream cipher: encrypt == decrypt). 5-byte nonce + 3-byte counter (2^24 blocks =
+    128 MB per frame, far more than a 960-byte frame needs); the wider nonce makes a within-epoch
+    nonce collision negligible."""
+    return DES.new(key, DES.MODE_CTR, nonce=nonce[:5]).encrypt(data)
+
+
+def aes_ctr(key: bytes, nonce: bytes, data: bytes) -> bytes:
+    """AES-CTR (a stream cipher: encrypt == decrypt), 8-byte nonce + 8-byte counter."""
+    return AES.new(key, AES.MODE_CTR, nonce=nonce[:8]).encrypt(data)
+
+
+def _rekey_digest(epoch: int, wrapped: bytes):
+    return SHA256.new(int(epoch).to_bytes(4, "big") + wrapped)
+
+
+def seal_rekey(receiver_public_key, sender_private_key, des_key: bytes, aes_key: bytes, epoch: int):
+    """One rekey block: the session keys RSA-wrapped to the receiver + the sender's signature over
+    (epoch || wrapped). Returns (wrapped, signature)."""
+    wrapped = wrap_keys(receiver_public_key, des_key, aes_key)
+    return wrapped, rsa_sign(sender_private_key, _rekey_digest(epoch, wrapped))
+
+
+def open_rekey(receiver_private_key, sender_public_key, wrapped: bytes, signature: bytes, epoch: int):
+    """Verify a rekey came from the sender, then unwrap the session keys -> (des, aes, mac_key).
+    Raises ValueError on a bad signature or unwrap. This is where the live call is authenticated:
+    a MITM must factor the sender's key to mint a rekey the receiver will accept."""
+    if not rsa_verify(sender_public_key, _rekey_digest(epoch, wrapped), signature):
+        raise ValueError("rekey signature does not match the sender's key")
+    des_key, aes_key = unwrap_keys(receiver_private_key, wrapped)
+    return des_key, aes_key, derive_mac_key(des_key, aes_key)
+
+
+def _frame_mac(mac_key: bytes, epoch: int, seq: int, nonce: bytes, ct: bytes) -> bytes:
+    msg = int(epoch).to_bytes(4, "big") + int(seq).to_bytes(8, "big") + nonce + ct
+    return hmac.new(mac_key, msg, hashlib.sha256).digest()[:SESSION_MAC_BYTES]
+
+
+def encrypt_frame(des_key: bytes, aes_key: bytes, mac_key: bytes, epoch: int, seq: int,
+                  pcm: bytes) -> bytes:
+    """One audio frame -> nonce || AES-CTR(DES-CTR(pcm)) || HMAC. CTR adds no padding and the random
+    per-frame nonce seeds the counters, so each frame decrypts on its own regardless of loss."""
+    nonce = get_random_bytes(FRAME_NONCE_BYTES)
+    ct = aes_ctr(aes_key, nonce, des_ctr(des_key, nonce, pcm))
+    return nonce + ct + _frame_mac(mac_key, epoch, seq, nonce, ct)
+
+
+def decrypt_frame(des_key: bytes, aes_key: bytes, mac_key: bytes, epoch: int, seq: int,
+                  frame: bytes) -> bytes:
+    """Reverse of encrypt_frame. Raises ValueError if the HMAC does not match (tamper / wrong key /
+    truncated)."""
+    if len(frame) < FRAME_NONCE_BYTES + SESSION_MAC_BYTES:
+        raise ValueError("frame too short")
+    nonce, ct, tag = (frame[:FRAME_NONCE_BYTES], frame[FRAME_NONCE_BYTES:-SESSION_MAC_BYTES],
+                      frame[-SESSION_MAC_BYTES:])
+    if not hmac.compare_digest(_frame_mac(mac_key, epoch, seq, nonce, ct), tag):
+        raise ValueError("frame MAC mismatch")
+    return des_ctr(des_key, nonce, aes_ctr(aes_key, nonce, ct))

@@ -28,7 +28,8 @@ import time
 import uuid
 
 DEFAULT_PEER_PORT = 5001       # TCP, receiver's key-exchange port
-BROADCAST_PORT = 7000          # UDP, the shared voice channel
+BROADCAST_PORT = 7000          # UDP, the shared voice-MESSAGE channel (record-then-send)
+CALL_PORT = 7001               # UDP, the shared LIVE-CALL channel (streaming frames)
 
 MAX_HEADER = 1 << 20          # 1 MB
 MAX_TOTAL = 512 << 20         # 512 MB
@@ -348,6 +349,114 @@ class BroadcastListener:
         now = time.time()
         for mid in [m for m, s in self._partial.items() if now - s["t"] > _BC_STALE]:
             self._partial.pop(mid, None)
+
+
+# ---------------------------------------------------------------------------
+# Live-call transport: one self-contained UDP datagram per frame, no reassembly.
+# Separate port from the message channel so the message path is untouched.
+# ---------------------------------------------------------------------------
+class DatagramSender:
+    """Holds UDP sockets open for a live call and sends one datagram per frame - broadcast on every
+    interface plus unicast to the peer(s), since hotspots forward unicast but often drop broadcast.
+    Reused across frames so a ~33 fps stream never reopens sockets."""
+
+    def __init__(self, port: int = CALL_PORT, addr: str = "255.255.255.255"):
+        self.port = int(port)
+        self._socks = [(_bcast_socket(src), dst) for src, dst in _bcast_targets(addr)]
+        self._uni = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self._uni.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+        except OSError:
+            pass
+
+    def send(self, payload: bytes, unicast=()) -> None:
+        for s, dst in self._socks:
+            try:
+                s.sendto(payload, (dst, self.port))
+            except OSError:
+                pass
+        for ip in unicast:
+            try:
+                self._uni.sendto(payload, (ip, self.port))
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        for s, _ in self._socks:
+            try:
+                s.close()
+            except OSError:
+                pass
+        try:
+            self._uni.close()
+        except OSError:
+            pass
+
+
+def send_datagram(payload: bytes, port: int = CALL_PORT, addr: str = "255.255.255.255",
+                  unicast=()) -> None:
+    """One-shot datagram send (opens, sends, closes). For infrequent sends and tests; a live call
+    uses a persistent DatagramSender instead."""
+    s = DatagramSender(port, addr)
+    try:
+        s.send(payload, unicast)
+    finally:
+        s.close()
+
+
+class DatagramListener:
+    """Listens on the live-call UDP port and hands each datagram raw to on_datagram(payload, addr).
+    No reassembly and no stale-sweep: live frames are self-contained and loss is expected (the jitter
+    buffer copes). Mirrors BroadcastListener's socket setup."""
+
+    def __init__(self, port: int = CALL_PORT, on_datagram=None, on_error=None, addr: str = ""):
+        self.addr, self.port = addr, int(port)
+        self.on_datagram = on_datagram or (lambda payload, a: None)
+        self.on_error = on_error or (lambda exc: None)
+        self._sock = None
+        self._running = False
+
+    def start(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+        except OSError:
+            pass
+        sock.bind((self.addr, self.port))
+        sock.settimeout(0.5)
+        self.port = sock.getsockname()[1]
+        self._sock, self._running = sock, True
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def stop(self) -> None:
+        self._running = False
+        if self._sock:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+
+    def _loop(self) -> None:
+        while self._running and self._sock is not None:
+            try:
+                data, src = self._sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                self.on_datagram(data, src)
+            except Exception as exc:
+                self.on_error(exc)
+
+    def inject(self, data: bytes, src) -> None:
+        """Feed a datagram captured off the wire (Phase B: the ARP-spoof sniffer) into the same path."""
+        try:
+            self.on_datagram(data, src)
+        except Exception as exc:
+            self.on_error(exc)
 
 
 def primary_ip() -> str:

@@ -18,6 +18,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import audio_io
+import live_call
 import net
 from crypto_layers import DATA_HOME
 from gui_common import SENDER_ACCENT, TkApp, labeled_entry, px, read_port, show_histogram_window
@@ -31,6 +32,7 @@ class SenderApp(TkApp):
         super().__init__(root, "[TX] Sender — Secure Voice", SENDER_ACCENT)
         self.node: PeerNode | None = None
         self.recorder = audio_io.Recorder()
+        self.call: live_call.CallSender | None = None
         self.audio: bytes | None = None
         self.last_ciphertext: bytes | None = None
         self.node_widgets = []
@@ -113,6 +115,22 @@ class SenderApp(TkApp):
         self.banner = self.make_banner(body, "The verdict shows on the RECEIVER's screen.")
         self.banner.pack(fill="x", pady=(px(self.root, 10), 0))
         self.send_prog = self.make_progress(body)
+
+        # ---- Live call (right)
+        wrap, body = self.section(right, "Live call",
+                                  "Phone-call mode: stream encrypted audio continuously to the selected "
+                                  "receiver (separate from Encrypt & Broadcast; needs a microphone).")
+        wrap.pack(fill="x", pady=(0, gap))
+        cf = ttk.Frame(body)
+        cf.pack(fill="x")
+        self.call_btn = ttk.Button(cf, text="\U0001f4de Start call", style="Accent.TButton",
+                                   command=self.start_call)
+        self.call_btn.pack(side="left")
+        self.end_call_btn = ttk.Button(cf, text="End call", command=self.end_call, state=tk.DISABLED)
+        self.end_call_btn.pack(side="left", padx=(px(self.root, 6), 0))
+        self.call_label = ttk.Label(body, text="Not in a call.", style="Helper.TLabel")
+        self.call_label.pack(anchor="w", pady=(px(self.root, 8), 0))
+        self.node_widgets.append(self.call_btn)
 
         # ---- Log (full width, bottom)
         wrap, body = self.section(main, "Encryption log")
@@ -228,6 +246,44 @@ class SenderApp(TkApp):
     def play_mine(self):
         if self.audio:
             audio_io.play_wav(self.audio)
+
+    # ============================================================= live call
+    def start_call(self):
+        if not self.node or self.call:
+            return
+        contact = self.contact_var.get()
+        if not contact:
+            messagebox.showwarning("No receiver", "Exchange keys with the receiver first.")
+            return
+        try:
+            self.call = live_call.CallSender(self.node, contact)
+            self.call.start()
+        except Exception as exc:
+            self.call = None
+            messagebox.showerror("Call failed", str(exc))
+            return
+        self.call_btn.config(state=tk.DISABLED)
+        self.end_call_btn.config(state=tk.NORMAL)
+        self.set_status(f"In a live call to {contact}")
+        self._call_tick()
+
+    def end_call(self):
+        if self.call:
+            self.call.stop()
+            self.call = None
+        self.call_btn.config(state=tk.NORMAL)
+        self.end_call_btn.config(state=tk.DISABLED)
+        self.call_label.config(text="Call ended.", foreground="")
+        if self.node:
+            self.set_status(f"{self.node.name} is ready")
+
+    def _call_tick(self):
+        if not self.call:
+            return
+        self.call_label.config(
+            text=f"● In call to '{self.call.contact}' - epoch {self.call.epoch}, "
+                 f"{self.call.seq} frames sent.", foreground="#B3261E")
+        self.root.after(300, self._call_tick)
 
     # ================================================================= send
     def send(self):

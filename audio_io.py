@@ -5,6 +5,7 @@ audio_io.py - microphone recording, WAV packing and playback (sounddevice + nump
 from __future__ import annotations
 
 import io
+import threading
 import time
 import wave
 
@@ -18,6 +19,13 @@ except Exception as exc:  # no PortAudio / no audio device: tests still run
     SD_ERROR = exc
 
 DEFAULT_RATE = 44100
+
+# Live-call audio format: fixed mono 16 kHz, 30 ms frames (480 samples, 960 bytes PCM). Fixed so the
+# datagram size is predictable and both ends agree without negotiation.
+CALL_RATE = 16000
+FRAME_MS = 30
+FRAME_SAMPLES = CALL_RATE * FRAME_MS // 1000     # 480
+FRAME_BYTES = FRAME_SAMPLES * 2                  # int16 mono -> 960 bytes
 
 
 def _require_sd():
@@ -222,3 +230,107 @@ class Recorder:
             raise RuntimeError("nothing was recorded (check the microphone)")
         pcm = np.concatenate(self._chunks).astype(np.int16).tobytes()
         return pcm_to_wav(pcm, self.rate)
+
+
+# ---------------------------------------------------------------------------
+# Live call: continuous capture + jitter-buffered playback
+# ---------------------------------------------------------------------------
+class MicStream:
+    """Continuous microphone capture for a live call. Hands each ~FRAME_MS frame of mono int16 PCM at
+    CALL_RATE to on_frame(pcm_bytes) as it is captured - no accumulation, unlike Recorder."""
+
+    def __init__(self, on_frame, rate: int = CALL_RATE, frame_samples: int = FRAME_SAMPLES,
+                 on_error=None):
+        self.on_frame = on_frame
+        self.on_error = on_error         # called once with the first frame error, so a dead call isn't silent
+        self.rate = rate
+        self.blocksize = max(1, int(frame_samples))
+        self._stream = None
+        self._reported = False
+
+    @property
+    def running(self) -> bool:
+        return self._stream is not None
+
+    def start(self) -> None:
+        snd = _require_sd()
+        self._stream = snd.InputStream(samplerate=self.rate, channels=1, dtype="int16",
+                                       blocksize=self.blocksize, callback=self._callback)
+        self._stream.start()
+
+    def _callback(self, indata, _frames, _time, _status):
+        try:
+            self.on_frame(indata.tobytes())          # (blocksize, 1) int16 -> mono PCM bytes
+        except Exception as exc:                     # must not crash the audio thread ...
+            if self.on_error and not self._reported:  # ... but report the first failure, don't hide it
+                self._reported = True
+                self.on_error(exc)
+
+    def stop(self) -> None:
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            stream.stop()
+            stream.close()
+
+
+class JitterPlayer:
+    """Plays live-call frames with a small jitter buffer. push(seq, pcm) inserts a frame; the output
+    callback pulls frames in sequence order, substituting silence for a missing or late one
+    (play-or-drop) so loss degrades the call instead of stalling it. The ordering logic (_next_block)
+    is pure and unit-testable with no audio device."""
+
+    def __init__(self, rate: int = CALL_RATE, frame_bytes: int = FRAME_BYTES):
+        self.rate = rate
+        self.frame_bytes = frame_bytes
+        self._buf: dict[int, bytes] = {}      # seq -> PCM frame bytes
+        self._next = None                     # next seq to play (set on first push)
+        self._lock = threading.Lock()
+        self._stream = None
+        self._silence = b"\x00" * frame_bytes
+        self.played = 0
+        self.lost = 0
+
+    def push(self, seq: int, pcm: bytes) -> None:
+        with self._lock:
+            if self._next is None:
+                self._next = seq              # start the cursor at the first frame we see
+            if seq >= self._next:
+                self._buf[seq] = pcm          # ignore frames already past (too late)
+                if len(self._buf) > 1000:     # ~30 s: bound growth if playback ever stalls
+                    for k in sorted(self._buf)[:len(self._buf) - 1000]:
+                        self._buf.pop(k, None)
+
+    def _next_block(self) -> bytes:
+        """The next frame to play, advancing the cursor. Silence (counted as lost) for a gap. Pure -
+        no audio device - so the loss/ordering behaviour is directly testable."""
+        with self._lock:
+            if self._next is None:
+                return self._silence          # nothing received yet
+            seq = self._next
+            pcm = self._buf.pop(seq, None)
+            for old in [k for k in self._buf if k < seq]:
+                self._buf.pop(old, None)      # drop anything older than the cursor
+            self._next = seq + 1
+            if pcm is None:
+                self.lost += 1
+                return self._silence
+            self.played += 1
+            return pcm if len(pcm) == self.frame_bytes else self._silence
+
+    def start(self) -> None:
+        snd = _require_sd()
+        self._stream = snd.OutputStream(samplerate=self.rate, channels=1, dtype="int16",
+                                        blocksize=self.frame_bytes // 2, callback=self._callback)
+        self._stream.start()
+
+    def _callback(self, outdata, frames, _time, _status):
+        buf = np.frombuffer(self._next_block(), dtype=np.int16)
+        if buf.size < frames:
+            buf = np.concatenate([buf, np.zeros(frames - buf.size, dtype=np.int16)])
+        outdata[:] = buf[:frames].reshape(-1, 1)
+
+    def stop(self) -> None:
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            stream.stop()
+            stream.close()
