@@ -320,6 +320,30 @@ class TestRevoiceDriver(unittest.TestCase):
             stt.transcribe, voice_mimic.mimic = o1, o2
         self.assertEqual(len(clips), 1)                       # transcribed -> cloned -> streamed once
 
+    def test_22_revoice_loop_segments_drained_audio(self):
+        import threading
+        tmp = tempfile.mkdtemp()
+        chan = mc.MitmChannel(port=0, data_root=tmp, log=QUIET, broadcast_addr="127.0.0.1",
+                              receiver_ip="127.0.0.1", call_autoplay=False)
+        segments = []
+        chan._forger = type("FakeForger", (), {"sender_name": "Alice"})()
+        chan._forge_stop = threading.Event()
+        # exactly one 4 s segment of decrypted audio, then nothing
+        big = bytes(int(4.0 * audio_io.CALL_RATE) * 2)
+        drained = {"done": False}
+
+        def fake_drain():
+            if drained["done"]:
+                return b""
+            drained["done"] = True
+            return big
+
+        chan.call.drain_pcm = fake_drain
+        chan._revoice_segment = lambda seg: (segments.append(seg), chan._forge_stop.set())[0]
+        chan._revoice_loop()                                  # runs until the stop event is set
+        self.assertEqual(len(segments), 1)                    # the drained audio became one ~4 s segment
+        self.assertEqual(len(segments[0]), int(4.0 * audio_io.CALL_RATE) * 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -613,7 +613,8 @@ class MitmChannel:
             self._revoice_segment(buf)
 
     def _revoice_segment(self, pcm: bytes) -> None:
-        if self._forger is None or len(pcm) < audio_io.FRAME_BYTES:
+        fg = self._forger                         # capture once: stop_forge_live may null it mid-segment
+        if fg is None or len(pcm) < audio_io.FRAME_BYTES:
             return
         try:
             text = stt.transcribe(audio_io.pcm_to_wav(pcm, audio_io.CALL_RATE)).strip()
@@ -622,12 +623,11 @@ class MitmChannel:
             return
         if not text:
             return
-        self.log(f"Re-voice: heard '{text[:48]}' - cloning in '{self._forger.sender_name}'s voice ...",
-                 "bad")
+        self.log(f"Re-voice: heard '{text[:48]}' - cloning in '{fg.sender_name}'s voice ...", "bad")
         try:
-            fake = voice_mimic.mimic(text, reference_wav=self.reference_for(self._forger.sender_name),
+            fake = voice_mimic.mimic(text, reference_wav=self.reference_for(fg.sender_name),
                                      log=self.log)
-            self._forger.stream_clip(fake)
+            fg.stream_clip(fake)
         except Exception as exc:
             self.log(f"Re-voice clone/stream failed: {exc}", "warn")
 
@@ -748,10 +748,12 @@ class CallInterceptor:
         return self.sender_name
 
     def drain_pcm(self) -> bytes:
-        """Return decrypted audio captured since the last call (for the B2 re-voice driver), and
-        advance the cursor. Empty bytes if nothing new."""
+        """Return decrypted audio captured since the last call (for the B2 re-voice driver) and FREE
+        it, so the buffer stays bounded over a long forged call. Only the forge driver drains; passive
+        listening never does, so `save_wav`'s full-call capture is unaffected."""
         new = self._pcm[self._drained:]
-        self._drained = len(self._pcm)
+        self._pcm = []
+        self._drained = 0
         return b"".join(new)
 
     def save_wav(self, path) -> int:

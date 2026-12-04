@@ -33,6 +33,7 @@ class ReceiverApp(TkApp):
         super().__init__(root, "[RX] Receiver — Secure Voice", RECEIVER_ACCENT)
         self.node: PeerNode | None = None
         self.call_rx: live_call.CallReceiver | None = None
+        self._call_listening = False
         self.msg_by_iid = {}
         self.build_header("Receiver", "Step 1: type your name and press Start listening.",
                           "offline", code="RX")
@@ -86,6 +87,9 @@ class ReceiverApp(TkApp):
         wrap.grid(row=2, column=0, sticky="ew", pady=(0, gap))
         self.call_banner = self.make_banner(body, "No live call. Listening on the call channel.")
         self.call_banner.pack(fill="x")
+        self.end_call_btn = ttk.Button(body, text="End call", command=self._toggle_call_listen,
+                                       state="disabled")
+        self.end_call_btn.pack(anchor="w", pady=(px(self.root, 8), 0))
 
         # ---- Inbox
         wrap, body = self.section(main, "Inbox")
@@ -141,6 +145,7 @@ class ReceiverApp(TkApp):
             try:
                 self.call_rx = live_call.CallReceiver(self.node)
                 self.call_rx.start()
+                self._call_listening = True
             except Exception as exc:                               # call channel optional; never block
                 self.log(f"Live-call channel unavailable: {exc}", "warn")
         except OSError as exc:
@@ -161,12 +166,37 @@ class ReceiverApp(TkApp):
         for w in (self.name_entry, self.port_entry, self.start_btn):
             w.config(state=tk.DISABLED)
         self.forget_btn.config(state=tk.NORMAL)
+        if self._call_listening:
+            self.end_call_btn.config(state=tk.NORMAL)
         self._refresh_contacts()
         self._call_tick()
 
+    def _toggle_call_listen(self):
+        """End call = stop listening to / playing the live call (hang up). Listen for calls = resume."""
+        if not self.node:
+            return
+        if self._call_listening:
+            if self.call_rx:
+                self.call_rx.stop()
+                self.call_rx = None
+            self._call_listening = False
+            self.end_call_btn.config(text="Listen for calls")
+            self.call_banner.config(text="Call ended - not listening on the call channel.",
+                                    bg="#0B0D11", fg="#8A93A3")
+        else:
+            try:
+                self.call_rx = live_call.CallReceiver(self.node)
+                self.call_rx.start()
+            except Exception as exc:
+                self.log(f"Could not start listening for calls: {exc}", "warn")
+                return
+            self._call_listening = True
+            self.end_call_btn.config(text="End call")
+            self.call_banner.config(text="Listening on the call channel.", bg="#0B0D11", fg="#8A93A3")
+
     def _call_tick(self):
         rx = self.call_rx
-        if rx and rx.active:
+        if self._call_listening and rx and rx.active:
             s = rx.status()
             self.call_banner.config(
                 bg=STATUS_COLORS.get(STATUS_VERIFIED, MUTED), fg="#0A0E14",
