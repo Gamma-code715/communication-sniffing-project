@@ -6,6 +6,7 @@ unicast datagram to only one socket), which matches how the separate laptops
 behave on a real hotspot. Run:  python -m unittest test_integration -v
 """
 
+import importlib.util
 import os
 import shutil
 import socket
@@ -15,6 +16,11 @@ import unittest
 
 # keep the forgery test fast and offline: never load the 1.8 GB XTTS model here
 os.environ["CS401_VOICE"] = "pyttsx3"
+
+# scapy is an OPTIONAL dependency (MITM ARP-spoof only); arp_spoof imports it lazily so the apps run
+# without it. The one test that builds scapy packets skips when it isn't installed, so a base install
+# (requirements.txt, no scapy) still passes `python -m unittest`.
+_HAS_SCAPY = importlib.util.find_spec("scapy") is not None
 
 import audio_io
 import mitm_core as mc
@@ -134,6 +140,7 @@ class TestBroadcastScenarios(unittest.TestCase):
         self.assertEqual(arp_spoof._mac_from_arp_output("10.210.19.68", out), "38:d5:7a:5e:60:83")
         self.assertIsNone(arp_spoof._mac_from_arp_output("10.210.19.99", out))
 
+    @unittest.skipUnless(_HAS_SCAPY, "scapy not installed (optional; MITM ARP-spoof only)")
     def test_26_arp_relay_jam_drops_voice_but_still_captures(self):
         # With ARP-spoof the receiver's only copy is the MITM's relay, so jamming = NOT forwarding
         # the victim's voice. While blocking: the voice frame must NOT be relayed (receiver gets
