@@ -652,6 +652,7 @@ class CallInterceptor:
         self._keys: dict[int, tuple] = {}         # epoch -> (des, aes, mac) once factored
         self._receiver_priv = None                # receiver private key, after factoring
         self._pcm: list[bytes] = []               # decrypted audio in arrival order, for saving
+        self._cipher = bytearray()                # a capped sample of RAW frame ciphertext (for proof)
         self._drained = 0                         # how many _pcm frames the re-voice driver has read
         self.sender_name = ""
         self.sender_src = ""                      # the sender's IP, seen on the call frames (for B2)
@@ -709,6 +710,8 @@ class CallInterceptor:
 
     def _on_audio(self, epoch: int, seq: int, frame: bytes) -> None:
         self.seen += 1
+        if len(self._cipher) < 262144:            # keep up to 256 KB of raw ciphertext to prove it is
+            self._cipher += frame                 # encrypted (works even before/without factoring)
         keys = self._keys.get(epoch)
         if keys is None:
             return                                # locked: not factored, or this epoch's rekey missed
@@ -746,6 +749,11 @@ class CallInterceptor:
         self.chan.log(f"FACTORED the receiver's key - the 'private' live call from "
                       f"'{self.sender_name}' is now wide open and playing.", "bad")
         return self.sender_name
+
+    def cipher_sample(self) -> bytes:
+        """A sample of the raw encrypted frame bytes as captured on the wire - to show (Listen / byte
+        stats) that the live call is only ciphertext to the MITM until it factors the receiver's key."""
+        return bytes(self._cipher)
 
     def drain_pcm(self) -> bytes:
         """Return decrypted audio captured since the last call (for the B2 re-voice driver) and FREE

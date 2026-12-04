@@ -260,6 +260,19 @@ class TestCallInterceptor(unittest.TestCase):
         self.ci._on_datagram(_audio_dg(d9, a9, m9, 9, 0), ("x", 1))
         self.assertEqual(self.ci.decoded, 0)                        # no keys for epoch 9 -> not decoded
 
+    def test_23_cipher_sample_is_ciphertext_while_locked(self):
+        import analysis
+        des, aes = cl.new_session_keys()
+        mac = cl.derive_mac_key(des, aes)
+        self.ci._on_datagram(self._rekey(1, des, aes), ("x", 1))
+        for seq in range(50):                                 # capture frames WITHOUT factoring
+            self.ci._on_datagram(_audio_dg(des, aes, mac, 1, seq), ("x", 1))
+        sample = self.ci.cipher_sample()
+        self.assertGreater(len(sample), 10000)
+        self.assertEqual(self.ci.decoded, 0)                  # still locked (not factored)
+        self.assertGreater(analysis.shannon_entropy(sample), 7.9)      # looks random, not audio
+        self.assertEqual(analysis.find_plaintext_markers(sample), [])  # no RIFF/WAVE markers
+
     def test_19_save_wav_writes_decrypted_audio(self):
         des, aes = cl.new_session_keys(); mac = cl.derive_mac_key(des, aes)
         self.ci._on_datagram(self._rekey(1, des, aes), ("x", 1))

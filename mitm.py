@@ -266,8 +266,14 @@ class MitmApp(TkApp):
         wrap.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, gap))
         self.call_status_label = self.make_banner(body, "No live call detected on the channel.")
         self.call_status_label.pack(fill="x")
+        cf0 = ttk.Frame(body)                    # proof tools: work BEFORE factoring (it's ciphertext)
+        cf0.pack(fill="x", pady=(px(self.root, 8), 0))
+        ttk.Button(cf0, text="\U0001f3a7 Listen in (static)", command=self.call_listen_static)\
+            .pack(side="left")
+        ttk.Button(cf0, text="Byte statistics", command=self.call_stats)\
+            .pack(side="left", padx=(px(self.root, 6), 0))
         cf = ttk.Frame(body)
-        cf.pack(fill="x", pady=(px(self.root, 8), 0))
+        cf.pack(fill="x", pady=(px(self.root, 6), 0))
         self.listen_btn = ttk.Button(cf, text="\U0001f4a5 Factor receiver RSA & listen",
                                      command=self.listen_call)
         self.listen_btn.pack(side="left")
@@ -287,6 +293,29 @@ class MitmApp(TkApp):
             "(decrypt -> transcribe -> clone -> stream, a few seconds behind), which the receiver "
             "accepts as VERIFIED. Needs ARP-spoof running to silence the real sender.")
             ).pack(anchor="w", pady=(px(self.root, 6), 0))
+
+    def call_listen_static(self):
+        sample = self.chan.call.cipher_sample() if self.chan else b""
+        if not sample:
+            messagebox.showinfo("No call frames yet", "No live-call audio captured yet. Wait for a call "
+                                "on the channel.")
+            return
+        audio_io.play_wav(audio_io.bytes_as_noise_wav(sample))
+        self.log("Playing the captured LIVE-call frames as audio -> static. They are DES+AES "
+                 "ciphertext; the voice is unreadable until the receiver's RSA is factored.", "warn")
+
+    def call_stats(self):
+        sample = self.chan.call.cipher_sample() if self.chan else b""
+        if not sample:
+            messagebox.showinfo("No call frames yet", "No live-call audio captured yet. Wait for a call "
+                                "on the channel.")
+            return
+        self.log(f"Live-call ciphertext: {len(sample):,} B, entropy "
+                 f"{analysis.shannon_entropy(sample):.3f} bits/byte (8 = random), chi-square "
+                 f"{analysis.chi_square_uniform(sample):,.0f} (~255 = random), WAV markers: "
+                 f"{analysis.find_plaintext_markers(sample) or 'none'}.", "bad")
+        show_histogram_window(self.root, "Live-call frames: encrypted bytes on the wire",
+                              [("Intercepted live-call ciphertext", sample, "#c01c28")])
 
     def listen_call(self):
         if not self.chan:
