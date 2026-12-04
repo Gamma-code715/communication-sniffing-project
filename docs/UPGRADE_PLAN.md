@@ -29,7 +29,7 @@ concrete crypto consequence (periodic rekeying) detailed in §3.2.1.
 
 | Requirement | Current state | Change needed | Risk/effort |
 |---|---|---|---|
-| **Live streaming** (phone-call style) | ✅ Phase A done — a secure live call added alongside the message model (session keys + rekeying + CTR frames + jitter buffer) | Phase B: the MITM on the live stream | **High** (Phase B remains) |
+| **Live streaming** (phone-call style) | ✅ Phase A + Phase B1 done — a secure live call (session keys + rekeying + CTR frames + jitter buffer), and the MITM PASSIVELY intercepts it (factor the receiver's key → decrypt the stream) | Phase B2: the MITM's ACTIVE attack on the live stream (jam + forge) | **High** (Phase B2 remains) |
 | **Remove autokey** | ✅ Done — autokey deleted; forge runs off the RSA break | None | — |
 | **Wi-Fi: scan → crack → connect** | ✅ Done — `wifi_access.py` (netsh scan/connect) + `wpa_crack.py` (WPA2 cracker, rules, hc22000) + MITM panel | None | — |
 | **Jam toggle + forge-as-sender** | ✅ Done — jam blocks real audio; factoring the sender's key signs forgeries AS the sender (receiver accepts VERIFIED) | None | — |
@@ -241,13 +241,22 @@ replaces the session entirely.
      `encrypt_frame`/`decrypt_frame` — DES+AES CTR + per-frame HMAC), a per-frame UDP path on
      `net.CALL_PORT` (7001), `MicStream`/`JitterPlayer` in `audio_io`, and a "Live call" section in
      both GUIs. Periodic signed rekeying with rolling epochs; jitter buffer tolerates loss. 14 tests
-     in `test_live.py`. **← Phase B is next.**
-   - ⬜ **Phase B:** the MITM on the live stream — a `DatagramListener` on `CALL_PORT` that captures a
-     rekey, factors the receiver key to decrypt (passive), or factors the sender key to mint rekeys +
-     stream cloned-voice frames while dropping the real sender (active jam+forge). Reuses the existing
-     factoring / impersonation / voice-profile code.
+     in `test_live.py`.
+   - ✅ **Phase B1 (done) — passive interception:** a `CallInterceptor` in `mitm_core` sniffs
+     `CALL_PORT`, captures the rekeys, and on "Factor receiver RSA & listen" factors the receiver's key
+     once (reusing `_fetch_receiver_pubkey`/`_factor_private`), unwraps each epoch's session keys
+     (`cl.unwrap_keys` — no signature check, since an eavesdropper doesn't verify authenticity), and
+     decrypts + plays the live stream. A "Live call interception" panel in `mitm.py`, an optional
+     `call_port` capture sink in `arp_spoof.py` (for a broadcast-dropping hotspot), and 4 tests. **←
+     Phase B2 is next.**
+   - ⬜ **Phase B2 — active attack:** ARP-spoof in-path, drop the real sender's call frames (honour
+     `is_blocking` in the `arp_spoof` `call_port` branch), factor the SENDER's key (`factor_sender_key`)
+     to mint rekeys signed as the sender (`seal_rekey`) and stream cloned-voice frames (the rolling
+     voice profile + `voice_mimic`), so the receiver plays only the forged call and marks it VERIFIED.
+     All the parts exist; B2 wires them to the call port.
 
-> Items 1–5 and §3.2 Phase A are complete. Only §3.2 Phase B (the MITM on the live stream) remains.
+> Items 1–5 and §3.2 Phase A + Phase B1 are complete. Only §3.2 Phase B2 (the MITM's active attack on
+> the live stream) remains.
 
 ---
 

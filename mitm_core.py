@@ -36,6 +36,7 @@ import analysis
 import audio_io
 import crypto_layers as cl
 import factoring
+import live_call
 import net
 import voice_mimic
 from peer_core import safe_name
@@ -74,7 +75,7 @@ class Intercept:
 class MitmChannel:
     def __init__(self, port: int = net.BROADCAST_PORT, data_root: str | Path = cl.DATA_HOME,
                  log=None, on_intercept=None, broadcast_addr: str = "255.255.255.255",
-                 receiver_ip: str = ""):
+                 receiver_ip: str = "", call_autoplay: bool = True):
         self.dir = Path(data_root) / "_mitm"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.log = log or (lambda msg, level="info": print(f"[MITM] {msg}"))
@@ -105,6 +106,7 @@ class MitmChannel:
             port, self._on_frame, on_error=lambda exc: self.log(f"Channel error: {exc}", "warn"),
             addr="", on_chunk=self._on_chunk)
         self._arp = None                     # ArpSpoofer, for a hotspot that drops broadcast
+        self.call = CallInterceptor(self, call_autoplay)   # passive live-call interception (3.2 Phase B)
 
     @property
     def port(self) -> int:
@@ -118,7 +120,8 @@ class MitmChannel:
         self.stop_arp_spoof()
         self._arp = arp_spoof.ArpSpoofer(sender_ip, receiver_ip, self.listener.port,
                                          on_payload=self.listener.inject, log=self.log,
-                                         is_blocking=lambda: self.block_enabled)
+                                         is_blocking=lambda: self.block_enabled,
+                                         call_port=net.CALL_PORT, on_call_payload=self.call.inject)
         self._arp.start()
         self.receiver_ip = receiver_ip       # so forge/tamper also unicast there
 
@@ -139,12 +142,14 @@ class MitmChannel:
 
     def start(self) -> None:
         self.listener.start()
-        self.log(f"Sniffing the voice channel on UDP {self.port}  "
-                 f"(my IPs: {', '.join(net.all_ipv4())})", "ok")
+        self.call.start()                    # also sniff the live-call channel (UDP CALL_PORT)
+        self.log(f"Sniffing the voice channel on UDP {self.port} and the live call on UDP "
+                 f"{net.CALL_PORT}  (my IPs: {', '.join(net.all_ipv4())})", "ok")
 
     def stop(self) -> None:
         self.stop_arp_spoof()
         self.listener.stop()
+        self.call.stop()
 
     def set_block(self, enabled: bool) -> None:
         """Turn the channel 'jam' on or off. When on, each new message from
@@ -529,3 +534,125 @@ class MitmChannel:
     def can_impersonate(self, sender: str) -> bool:
         """True once the sender's private key has been factored (forgeries will VERIFY)."""
         return safe_name(sender) in self._sender_keys
+
+
+class CallInterceptor:
+    """Passive live-call interception (UPGRADE_PLAN 3.2.1). The MITM joins late, sniffs the live-call
+    channel (UDP CALL_PORT), and captures the periodic signed rekey blocks. Once the user factors the
+    RECEIVER's weak 256-bit RSA (yafu), it unwraps the per-epoch session keys and decrypts the live
+    audio from that point on - the late joiner only misses audio before its first captured rekey.
+
+    Reading needs ONLY the receiver's key: an eavesdropper does not verify the sender's signature, so
+    it uses cl.unwrap_keys (not cl.open_rekey). Active forgery - which DOES need the sender's key - is
+    Phase B2."""
+
+    def __init__(self, chan: "MitmChannel", autoplay: bool = True):
+        self.chan = chan
+        self.autoplay = autoplay              # False in tests so no audio device is opened
+        self.listener = net.DatagramListener(net.CALL_PORT, on_datagram=self._on_datagram,
+                                             on_error=lambda exc: chan.log(f"Call channel: {exc}", "warn"))
+        self.player = audio_io.JitterPlayer()
+        self._wrapped: dict[int, bytes] = {}      # epoch -> captured RSA-wrapped session keys
+        self._keys: dict[int, tuple] = {}         # epoch -> (des, aes, mac) once factored
+        self._receiver_priv = None                # receiver private key, after factoring
+        self._pcm: list[bytes] = []               # decrypted audio in arrival order, for saving
+        self.sender_name = ""
+        self.epoch = 0
+        self.seen = 0                             # audio frames observed on the channel
+        self.decoded = 0                          # audio frames actually decrypted (after the break)
+
+    @property
+    def live(self) -> bool:
+        return bool(self._wrapped)
+
+    @property
+    def broken(self) -> bool:
+        return self._receiver_priv is not None
+
+    def start(self) -> None:
+        self.listener.start()
+
+    def stop(self) -> None:
+        self.listener.stop()
+        try:
+            self.player.stop()
+        except Exception:
+            pass
+
+    def inject(self, data: bytes, src) -> None:
+        """Feed a datagram captured off the wire (ARP-spoof) through the same path as the socket."""
+        self._on_datagram(data, src)
+
+    def _on_datagram(self, data: bytes, src) -> None:
+        parsed = live_call.parse_voice(data)
+        if parsed is None:
+            return
+        ftype, epoch, seq, body = parsed
+        if ftype == live_call.TYPE_REKEY:
+            self._on_rekey(epoch, body)
+        elif ftype == live_call.TYPE_AUDIO:
+            self._on_audio(epoch, seq, body)
+
+    def _on_rekey(self, epoch: int, body: bytes) -> None:
+        try:
+            wrapped, _sig, name = live_call.parse_rekey_body(body)
+        except ValueError:
+            return
+        first = epoch not in self._wrapped
+        self._wrapped[epoch] = wrapped
+        self.sender_name, self.epoch = safe_name(name), epoch
+        if self.broken:                           # already factored: unwrap this new epoch at once
+            self._unwrap(epoch, wrapped)
+        elif first:
+            self.chan.log(f"LIVE call rekey from '{name}' (epoch {epoch}) captured - Factor the "
+                          f"receiver's RSA to listen in.", "step")
+
+    def _on_audio(self, epoch: int, seq: int, frame: bytes) -> None:
+        self.seen += 1
+        keys = self._keys.get(epoch)
+        if keys is None:
+            return                                # locked: not factored, or this epoch's rekey missed
+        try:
+            pcm = cl.decrypt_frame(keys[0], keys[1], keys[2], epoch, seq, frame)
+        except ValueError:
+            return
+        self.decoded += 1
+        self._pcm.append(pcm)
+        self.player.push(seq, pcm)
+
+    def _unwrap(self, epoch: int, wrapped: bytes) -> None:
+        try:
+            des, aes = cl.unwrap_keys(self._receiver_priv, wrapped)
+            self._keys[epoch] = (des, aes, cl.derive_mac_key(des, aes))
+        except ValueError:
+            pass
+
+    def break_call(self) -> str:
+        """Factor the receiver's 256-bit RSA (yafu) and unwrap every captured epoch's session keys;
+        after this, audio decrypts live. Needs the receiver's IP set on the channel."""
+        if not self._wrapped:
+            raise RuntimeError("no live call captured yet - wait for a rekey on the call channel")
+        pub = self.chan._fetch_receiver_pubkey()
+        self.chan.log(f"Factoring the receiver's RSA-256 ({int(pub.n).bit_length()}-bit) to read the "
+                      f"live call (yafu) ...", "step")
+        self._receiver_priv = self.chan._factor_private(pub)
+        for epoch, wrapped in list(self._wrapped.items()):
+            self._unwrap(epoch, wrapped)
+        if self.autoplay:
+            try:
+                self.player.start()
+            except Exception as exc:              # no audio device (headless): decode-only still works
+                self.chan.log(f"Live-call playback unavailable ({exc}); decoding only.", "warn")
+        self.chan.log(f"FACTORED the receiver's key - the 'private' live call from "
+                      f"'{self.sender_name}' is now wide open and playing.", "bad")
+        return self.sender_name
+
+    def save_wav(self, path) -> int:
+        """Write the decrypted audio captured so far as a WAV. Returns the number of frames saved."""
+        with open(path, "wb") as f:
+            f.write(audio_io.pcm_to_wav(b"".join(self._pcm), audio_io.CALL_RATE))
+        return len(self._pcm)
+
+    def status(self) -> dict:
+        return {"live": self.live, "broken": self.broken, "sender": self.sender_name,
+                "epoch": self.epoch, "seen": self.seen, "decoded": self.decoded}

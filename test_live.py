@@ -8,7 +8,9 @@ import unittest
 
 import audio_io
 import crypto_layers as cl
+import factoring
 import live_call as L
+import mitm_core as mc
 import net
 from peer_core import PeerNode
 
@@ -200,6 +202,75 @@ class TestLatency(unittest.TestCase):
         out = cl.decrypt_frame(des, aes, mac, epoch, seq, body)
         self.assertEqual(out, PCM)
         self.assertLess(time.perf_counter() - t0, 0.05)
+
+
+class TestCallInterceptor(unittest.TestCase):
+    """The MITM listens to a live call: capture rekeys, factor the RECEIVER's key, decrypt the stream.
+    Factoring and the receiver-pubkey fetch are stubbed, like test_integration.test_16."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.alice = _peer("Alice", self.tmp)
+        self.bob = _peer("Bob", self.tmp)
+        self.chan = mc.MitmChannel(port=0, data_root=self.tmp, log=QUIET, broadcast_addr="127.0.0.1",
+                                   receiver_ip="127.0.0.1", call_autoplay=False)   # no audio device in tests
+        self.ci = self.chan.call
+        self._orig = (factoring.factor_semiprime, net.request)
+        factoring.factor_semiprime = lambda n: tuple(sorted(
+            (int(self.bob.private_key.p), int(self.bob.private_key.q))))
+        net.request = lambda ip, p, hdr, **k: ({"type": "pubkey"}, [self.bob.public_key.export_key()])
+
+    def tearDown(self):
+        factoring.factor_semiprime, net.request = self._orig
+
+    def _rekey(self, epoch, des, aes):
+        w, s = cl.seal_rekey(self.bob.public_key, self.alice.private_key, des, aes, epoch)
+        return L.pack_voice(L.TYPE_REKEY, epoch, 0, L.pack_rekey_body(w, s, "Alice"))
+
+    def test_16_locked_until_factored_then_decrypts_live(self):
+        des, aes = cl.new_session_keys()
+        mac = cl.derive_mac_key(des, aes)
+        self.ci._on_datagram(self._rekey(1, des, aes), ("x", 1))
+        self.assertTrue(self.ci.live and not self.ci.broken)
+        # before factoring: frames are seen but locked (cannot decrypt)
+        self.ci._on_datagram(_audio_dg(des, aes, mac, 1, 0), ("x", 1))
+        self.assertEqual((self.ci.seen, self.ci.decoded), (1, 0))
+        # factor the receiver's key, then frames decrypt live
+        self.assertEqual(self.ci.break_call(), "Alice")
+        self.assertTrue(self.ci.broken)
+        for seq in range(1, 4):
+            self.ci._on_datagram(_audio_dg(des, aes, mac, 1, seq), ("x", 1))
+        self.assertEqual(self.ci.decoded, 3)
+        self.assertTrue(all(self.ci.player._next_block() != self.ci.player._silence for _ in range(3)))
+
+    def test_17_new_epoch_after_break_is_unwrapped_automatically(self):
+        d1, a1 = cl.new_session_keys()
+        self.ci._on_datagram(self._rekey(1, d1, a1), ("x", 1))
+        self.ci.break_call()
+        d2, a2 = cl.new_session_keys(); m2 = cl.derive_mac_key(d2, a2)
+        self.ci._on_datagram(self._rekey(2, d2, a2), ("x", 1))      # rolled after the break
+        self.ci._on_datagram(_audio_dg(d2, a2, m2, 2, 0), ("x", 1))
+        self.assertEqual(self.ci.decoded, 1)                        # unwrapped the new epoch on arrival
+
+    def test_18_frame_for_uncaptured_epoch_stays_locked(self):
+        d1, a1 = cl.new_session_keys()
+        self.ci._on_datagram(self._rekey(1, d1, a1), ("x", 1))
+        self.ci.break_call()
+        d9, a9 = cl.new_session_keys(); m9 = cl.derive_mac_key(d9, a9)   # epoch 9 rekey never captured
+        self.ci._on_datagram(_audio_dg(d9, a9, m9, 9, 0), ("x", 1))
+        self.assertEqual(self.ci.decoded, 0)                        # no keys for epoch 9 -> not decoded
+
+    def test_19_save_wav_writes_decrypted_audio(self):
+        des, aes = cl.new_session_keys(); mac = cl.derive_mac_key(des, aes)
+        self.ci._on_datagram(self._rekey(1, des, aes), ("x", 1))
+        self.ci.break_call()
+        for seq in range(5):
+            self.ci._on_datagram(_audio_dg(des, aes, mac, 1, seq), ("x", 1))
+        out = f"{self.tmp}/call.wav"
+        self.assertEqual(self.ci.save_wav(out), 5)
+        info = audio_io.wav_info(audio_io.load_wav_file(out))
+        self.assertEqual(info["rate"], audio_io.CALL_RATE)
+        self.assertAlmostEqual(info["seconds"], 5 * audio_io.FRAME_MS / 1000.0, places=2)
 
 
 if __name__ == "__main__":

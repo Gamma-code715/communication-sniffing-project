@@ -13,6 +13,9 @@ the route). It can:
     but if the MITM also FACTORS THE SENDER's 256-bit key it signs AS the sender,
     and the receiver accepts the forgery as genuine (VERIFIED) - an undetectable
     impersonation, and the point of the jam-and-forge active attack.
+  * LISTEN to a LIVE call - capture the periodic rekeys, factor the RECEIVER's
+    256-bit key, and decrypt + play the live voice stream in real time (passive;
+    UPGRADE_PLAN 3.2 Phase B). Active jam/forge of the live call is Phase B2.
 """
 
 from __future__ import annotations
@@ -79,10 +82,12 @@ class MitmApp(TkApp):
         main.pack(fill="both", expand=True)
         main.columnconfigure(0, weight=2, uniform="x")
         main.columnconfigure(1, weight=3, uniform="x")
-        main.rowconfigure(3, weight=1)
+        main.rowconfigure(4, weight=1)
 
         # ---- Wi-Fi access (full width): scan, crack, connect - the MITM gets onto the hotspot first
         self._build_wifi(main, gap)
+        # ---- Live call interception (full width)
+        self._build_call(main, gap)
 
         # ---- Voice channel (full width)
         wrap, body = self.section(main, "Voice channel")
@@ -123,7 +128,7 @@ class MitmApp(TkApp):
 
         # ---- Active attack (left)
         wrap, body = self.section(main, "Tamper & forge")
-        wrap.grid(row=2, column=0, sticky="nsew", pady=(0, gap), padx=(0, gap))
+        wrap.grid(row=3, column=0, sticky="nsew", pady=(0, gap), padx=(0, gap))
         body.columnconfigure(0, weight=1)
         ttk.Label(body, text="Fake sentence to say in the sender's voice:").grid(row=0, column=0, sticky="w")
         self.text_entry = ttk.Entry(body, width=34)
@@ -164,7 +169,7 @@ class MitmApp(TkApp):
 
         # ---- Intercepted traffic (right)
         wrap, body = self.section(main, "Intercepted messages")
-        wrap.grid(row=2, column=1, sticky="nsew", pady=(0, gap))
+        wrap.grid(row=3, column=1, sticky="nsew", pady=(0, gap))
         body.columnconfigure(0, weight=1)
         cols = ("#", "time", "route", "size", "note")
         self.tree = ttk.Treeview(body, columns=cols, show="headings", height=5, selectmode="browse")
@@ -199,7 +204,7 @@ class MitmApp(TkApp):
 
         # ---- Attacker log (full width)
         wrap, body = self.section(main, "Attacker log")
-        wrap.grid(row=3, column=0, columnspan=2, sticky="nsew")
+        wrap.grid(row=4, column=0, columnspan=2, sticky="nsew")
         self.build_log(body, height=6).pack(fill="both", expand=True)
         self._apply_mode()
 
@@ -247,6 +252,77 @@ class MitmApp(TkApp):
         progf = ttk.Frame(body, style="Card.TFrame")       # pack-only host (body uses grid)
         progf.grid(row=4, column=0, columnspan=6, sticky="ew")
         self.wifi_prog = self.make_progress(progf)
+
+    # =============================================================== Live call panel
+    def _build_call(self, main, gap):
+        """Passive live-call interception: factor the receiver's RSA, then decrypt the stream live."""
+        wrap, body = self.section(main, "Live call interception",
+                                  "When a sender starts a LIVE call to a receiver, its frames cross "
+                                  "this channel too. Factor the receiver's RSA-256 to unwrap the "
+                                  "session keys and hear the 'private' call in real time.")
+        wrap.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, gap))
+        self.call_status_label = self.make_banner(body, "No live call detected on the channel.")
+        self.call_status_label.pack(fill="x")
+        cf = ttk.Frame(body)
+        cf.pack(fill="x", pady=(px(self.root, 8), 0))
+        self.listen_btn = ttk.Button(cf, text="\U0001f4a5 Factor receiver RSA & listen",
+                                     command=self.listen_call)
+        self.listen_btn.pack(side="left")
+        ttk.Button(cf, text="\U0001f3a7 Save decrypted call", command=self.save_call)\
+            .pack(side="left", padx=(px(self.root, 6), 0))
+
+    def listen_call(self):
+        if not self.chan:
+            messagebox.showinfo("Start first", "Press Start sniffing before listening to a call.")
+            return
+        if not self.chan.call.live:
+            messagebox.showinfo("No live call", "No live call captured yet. Wait for the sender to "
+                                "start a call (a rekey must arrive on the call channel).")
+            return
+        ip = self.recv_ip.get().strip()
+        if not ip:
+            messagebox.showwarning("Receiver IP", "Type the receiver's IP (or Scan for receiver) so I "
+                                   "can fetch its public key to factor.")
+            return
+        self.chan.receiver_ip = ip
+        if not messagebox.askyesno("Factor receiver RSA & listen", (
+            "Break into the LIVE call by FACTORING the receiver's 256-bit RSA key, then unwrap the "
+            "session keys and decrypt the call in real time.\n\nThis is real cryptanalysis: a 256-bit "
+            "modulus falls to yafu in seconds. Run it in the background?")):
+            return
+        self._mitm_begin_work("Factoring the receiver's RSA-256 to open the live call ...")
+        self.background(self.chan.call.break_call, busy=[self.listen_btn], on_finally=self._mitm_end_work,
+                        done=lambda sender: messagebox.showinfo("Live call open",
+                            f"Factored the receiver's key - now decrypting and playing the live call "
+                            f"from '{sender}'. Use 'Save decrypted call' to keep a WAV."))
+
+    def save_call(self):
+        if not self.chan or self.chan.call.decoded == 0:
+            messagebox.showinfo("Save call", "No decrypted call audio yet. Factor the receiver's RSA "
+                                "first, while a call is live.")
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".wav", initialfile="intercepted_call.wav",
+                                            filetypes=[("WAV audio", "*.wav"), ("All files", "*.*")])
+        if not path:
+            return
+        n = self.chan.call.save_wav(path)
+        self.log(f"Saved {n} decrypted live-call frames to {path}", "info")
+        messagebox.showinfo("Saved", f"Wrote {n} frames of decrypted live-call audio to\n{path}")
+
+    def _call_status_tick(self):
+        if not self.chan:
+            return
+        s = self.chan.call.status()
+        if not s["live"]:
+            txt = "No live call detected on the channel."
+        elif not s["broken"]:
+            txt = (f"● LIVE call from '{s['sender']}' detected - epoch {s['epoch']}, "
+                   f"{s['seen']} frames seen (locked). Factor the receiver's RSA to listen.")
+        else:
+            txt = (f"● LISTENING to '{s['sender']}' - epoch {s['epoch']}, "
+                   f"{s['decoded']} frames decrypted and playing.")
+        self.call_status_label.config(text=txt)
+        self.root.after(500, self._call_status_tick)
 
     def _wifi_sig_for(self, ssid):
         n = self.wifi_networks.get(ssid)
@@ -474,6 +550,7 @@ class MitmApp(TkApp):
         self.port_entry.config(state=tk.DISABLED)
         self.set_status(f"Sniffing UDP {self.chan.port}")
         self.set_hint("Listening on the voice channel. Intercepted messages appear on the right.")
+        self._call_status_tick()                 # begin polling the live-call interceptor's status
 
     # ========================================================= intercepts
     def _row_values(self, icpt):
