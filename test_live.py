@@ -191,6 +191,22 @@ class TestCallReceiver(unittest.TestCase):
         self.assertEqual(self.rx.epoch, 1)                         # banner tracks the current call
         self.assertIn(500, self.rx.player._buf)
 
+    def test_24_rides_the_node_channel_via_demux(self):
+        # The multi-device fix: start() hooks the node's own BroadcastListener (port 7000, the proven
+        # channel), and a CS4L live-call datagram injected there is demultiplexed to the receiver - so
+        # the call reaches it wherever messages do. (No separate port/socket.)
+        self.rx.start()
+        self.assertIsNotNone(self.bob.channel.on_datagram)         # hooked onto the node's channel
+        des, aes = cl.new_session_keys()
+        mac = cl.derive_mac_key(des, aes)
+        self.bob.channel.inject(self._rekey_dg(1, des, aes), ("x", 1))   # via BroadcastListener._take
+        self.bob.channel.inject(_audio_dg(des, aes, mac, 1, 0), ("x", 1))
+        self.assertEqual(self.rx.sender_name, "Alice")
+        self.assertEqual(self.rx.bad, 0)
+        self.assertEqual(self.rx.player._next_block(), PCM)         # demuxed + decrypted
+        self.rx.stop()
+        self.assertIsNone(self.bob.channel.on_datagram)             # unhooked on hang up
+
 
 class TestLatency(unittest.TestCase):
     def test_14_one_frame_under_50ms(self):

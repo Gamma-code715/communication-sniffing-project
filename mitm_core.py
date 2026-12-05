@@ -126,7 +126,6 @@ class MitmChannel:
         self._arp = arp_spoof.ArpSpoofer(sender_ip, receiver_ip, self.listener.port,
                                          on_payload=self.listener.inject, log=self.log,
                                          is_blocking=lambda: self.block_enabled,
-                                         call_port=net.CALL_PORT, on_call_payload=self.call.inject,
                                          call_is_blocking=lambda: self.call_block)
         self._arp.start()
         self.receiver_ip = receiver_ip       # so forge/tamper also unicast there
@@ -645,8 +644,6 @@ class CallInterceptor:
     def __init__(self, chan: "MitmChannel", autoplay: bool = True):
         self.chan = chan
         self.autoplay = autoplay              # False in tests so no audio device is opened
-        self.listener = net.DatagramListener(net.CALL_PORT, on_datagram=self._on_datagram,
-                                             on_error=lambda exc: chan.log(f"Call channel: {exc}", "warn"))
         self.player = audio_io.JitterPlayer()
         self._wrapped: dict[int, bytes] = {}      # epoch -> captured RSA-wrapped session keys
         self._keys: dict[int, tuple] = {}         # epoch -> (des, aes, mac) once factored
@@ -669,18 +666,18 @@ class CallInterceptor:
         return self._receiver_priv is not None
 
     def start(self) -> None:
-        self.listener.start()
+        # Ride the MITM's existing sniff channel (BroadcastListener on port 7000), demuxed by frame
+        # magic - so the MITM intercepts the live call wherever it already sniffs messages (broadcast,
+        # or ARP-spoof inject), with no separate port/socket.
+        self.chan.listener.on_datagram = self._on_datagram
 
     def stop(self) -> None:
-        self.listener.stop()
+        if self.chan.listener.on_datagram == self._on_datagram:   # == not is: bound methods aren't identical
+            self.chan.listener.on_datagram = None
         try:
             self.player.stop()
         except Exception:
             pass
-
-    def inject(self, data: bytes, src) -> None:
-        """Feed a datagram captured off the wire (ARP-spoof) through the same path as the socket."""
-        self._on_datagram(data, src)
 
     def _on_datagram(self, data: bytes, src) -> None:
         parsed = live_call.parse_voice(data)

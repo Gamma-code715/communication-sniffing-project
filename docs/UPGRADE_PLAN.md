@@ -238,12 +238,14 @@ replaces the session entirely.
    (not replacing it), so every earlier feature and its tests keep working.
    - ✅ **Phase A (done):** a secure live call, Sender↔Receiver, no MITM. New `live_call.py`
      (`CallSender`/`CallReceiver`), session-key crypto in `crypto_layers` (`seal_rekey`/`open_rekey`,
-     `encrypt_frame`/`decrypt_frame` — DES+AES CTR + per-frame HMAC), a per-frame UDP path on
-     `net.CALL_PORT` (7001), `MicStream`/`JitterPlayer` in `audio_io`, and a "Live call" section in
-     both GUIs. Periodic signed rekeying with rolling epochs; jitter buffer tolerates loss. 14 tests
-     in `test_live.py`.
-   - ✅ **Phase B1 (done) — passive interception:** a `CallInterceptor` in `mitm_core` sniffs
-     `CALL_PORT`, captures the rekeys, and on "Factor receiver RSA & listen" factors the receiver's key
+     `encrypt_frame`/`decrypt_frame` — DES+AES CTR + per-frame HMAC), per-frame UDP frames that ride the
+     SAME shared voice channel as messages (UDP 7000), tagged `CS4L` and demultiplexed by the receiver's
+     existing `BroadcastListener` (so the call reaches the receiver wherever messages do, no extra port),
+     `MicStream`/`JitterPlayer` in `audio_io`, and a "Live call" section in both GUIs. Periodic signed
+     rekeying with rolling epochs; jitter buffer tolerates loss. Tests in `test_live.py`.
+   - ✅ **Phase B1 (done) — passive interception:** a `CallInterceptor` in `mitm_core` hooks the MITM's
+     sniff channel (demux by magic), captures the rekeys, and on "Factor receiver RSA & listen" factors
+     the receiver's key
      once (reusing `_fetch_receiver_pubkey`/`_factor_private`), unwraps each epoch's session keys
      (`cl.unwrap_keys` — no signature check, since an eavesdropper doesn't verify authenticity), and
      decrypts + plays the live stream. A "Live call interception" panel in `mitm.py`, an optional

@@ -28,13 +28,14 @@ import time
 import uuid
 
 DEFAULT_PEER_PORT = 5001       # TCP, receiver's key-exchange port
-BROADCAST_PORT = 7000          # UDP, the shared voice-MESSAGE channel (record-then-send)
-CALL_PORT = 7001               # UDP, the shared LIVE-CALL channel (streaming frames)
+BROADCAST_PORT = 7000          # UDP, the shared voice channel: MESSAGES (CS4V) and LIVE-CALL (CS4L)
+CALL_PORT = BROADCAST_PORT     # live-call frames ride the SAME proven channel, demuxed by magic
 
 MAX_HEADER = 1 << 20          # 1 MB
 MAX_TOTAL = 512 << 20         # 512 MB
 
 _BC_MAGIC = b"CS4V"
+_CALL_MAGIC = b"CS4L"         # live-call frame magic (live_call._MAGIC); demuxed off the same channel
 _BC_PREFIX = struct.Struct(">4s16sII")   # magic, msg_id, n_chunks, index
 BC_CHUNK = 1400               # fits one Wi-Fi frame, so no IP fragmentation
 BC_BURST = 64                 # chunks sent back-to-back before a pacing pause (~90 KB)
@@ -259,12 +260,13 @@ class BroadcastListener:
     if it returns True the chunk is dropped (used by the MITM to jam)."""
 
     def __init__(self, port: int = BROADCAST_PORT, handler=None, on_error=None, addr: str = "",
-                 on_chunk=None, on_progress=None):
+                 on_chunk=None, on_progress=None, on_datagram=None):
         self.addr, self.port = addr, int(port)
         self.handler = handler or (lambda h, p, a: None)
         self.on_error = on_error or (lambda exc: None)
         self.on_chunk = on_chunk
         self.on_progress = on_progress    # on_progress(mid, received, total): UI reassembly meter
+        self.on_datagram = on_datagram    # live-call (CS4L) datagrams: delivered raw, no reassembly
         self._sock = None
         self._running = False
         self._partial: dict[bytes, dict] = {}
@@ -322,6 +324,9 @@ class BroadcastListener:
         if self._since_sweep >= 512:
             self._since_sweep = 0
             self._drop_stale()
+        if self.on_datagram is not None and data[:4] == _CALL_MAGIC:
+            self.on_datagram(data, src)      # a live-call frame: self-contained, no reassembly
+            return
         if len(data) < _BC_PREFIX.size or data[:4] != _BC_MAGIC:
             return
         _, mid, n, index = _BC_PREFIX.unpack(data[:_BC_PREFIX.size])

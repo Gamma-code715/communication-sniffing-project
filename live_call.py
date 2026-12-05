@@ -2,8 +2,11 @@
 live_call.py (project v2) - the live, phone-call-style voice channel (UPGRADE_PLAN 3.2, Phase A).
 
 This is ADDED ALONGSIDE the record-then-send message model; it does not replace it. A call streams
-small audio frames continuously over its own UDP port (net.CALL_PORT = 7001), separate from the
-message channel (7000), so nothing in the message path changes.
+small audio frames continuously over the SAME shared voice channel the messages use (UDP 7000),
+tagged with a distinct magic (CS4L) so the receiver's existing listener demultiplexes them from the
+message chunks (CS4V) - no reassembly, no separate port. Riding the proven channel means the call
+reaches the receiver wherever messages do (and needs no extra firewall opening); nothing in the
+message path changes.
 
 Crypto follows the SRTP pattern (crypto_layers):
   * At call setup the Sender makes random DES+AES **session keys**, RSA-wraps them with the Receiver's
@@ -17,8 +20,8 @@ The Receiver verifies each rekey's signature against the sender's **pinned** key
 sender - or, in Phase B, a MITM that has factored the sender's key - can start an accepted call),
 decrypts frames of each epoch, and plays them through a jitter buffer that tolerates loss.
 
-Phase B (MITM live interception) will add a DatagramListener on CALL_PORT and reuse open_rekey /
-decrypt_frame plus the existing factoring / impersonation / voice-profile code.
+Phase B (MITM live interception) hooks the MITM's own channel the same way (demux by magic) and reuses
+open_rekey / decrypt_frame plus the existing factoring / impersonation / voice-profile code.
 """
 from __future__ import annotations
 
@@ -146,8 +149,6 @@ class CallReceiver:
     def __init__(self, node, autoplay: bool = True):
         self.node = node
         self.autoplay = autoplay
-        self.listener = net.DatagramListener(net.CALL_PORT, on_datagram=self._on_datagram,
-                                             on_error=lambda exc: node.log(f"Call channel: {exc}", "warn"))
         self.player = audio_io.JitterPlayer()
         self._keys: dict[int, tuple] = {}     # epoch -> (des, aes, mac); current + previous kept
         self.sender_name = ""
@@ -161,16 +162,20 @@ class CallReceiver:
         return bool(self._keys)
 
     def start(self) -> None:
+        # Ride the node's EXISTING voice channel (the proven BroadcastListener on port 7000), demuxed by
+        # frame magic - so the call reaches the receiver wherever messages do. Hook listening FIRST, then
+        # audio output, so a slow/failed audio device can never stop the call being received.
+        self.node.channel.on_datagram = self._on_datagram
         if self.autoplay:
             try:
                 self.player.start()
                 self._audio_ok = True
             except Exception as exc:          # no audio device (e.g. headless): decrypt still runs
                 self.node.log(f"Live-call playback unavailable ({exc}); decoding only.", "warn")
-        self.listener.start()
 
     def stop(self) -> None:
-        self.listener.stop()
+        if self.node.channel.on_datagram == self._on_datagram:   # == not is: bound methods aren't identical
+            self.node.channel.on_datagram = None
         try:
             self.player.stop()
         except Exception:
