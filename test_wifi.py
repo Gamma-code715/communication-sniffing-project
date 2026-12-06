@@ -98,6 +98,24 @@ class TestWpaCrack(unittest.TestCase):
         hs = wpa_crack.generate_handshake("Home", "password123")
         self.assertIsNone(wpa_crack.crack(hs, ["password"], should_stop=lambda: True))
 
+    def test_14_mask_parse_and_keyspace(self):
+        self.assertEqual(wpa_crack.mask_keyspace("sos?d?d"), 100)          # two digit positions
+        self.assertEqual(wpa_crack.mask_keyspace("?l?l"), 26 * 26)
+        sets = wpa_crack.parse_mask("a?d")
+        self.assertEqual(sets[0], "a")
+        self.assertEqual(len(sets[1]), 10)
+        self.assertEqual(wpa_crack.parse_mask("??"), ["?"])                # ?? = a literal '?'
+        self.assertRaises(ValueError, wpa_crack.parse_mask, "a?z")         # unknown ?x token
+        self.assertRaises(ValueError, wpa_crack.parse_mask, "ab?")         # dangling '?'
+
+    def test_15_mask_cracks_a_structured_password_the_dict_misses(self):
+        # 'sos42' is sos + 2 digits: not a word-plus-rule-suffix, so the dictionary can't reach it,
+        # but a mask brute-forces it (the sos######## case the user asked about, in miniature).
+        hs = wpa_crack.generate_handshake("Home", "sos42")
+        self.assertIsNone(wpa_crack.crack(hs, ["sos", "password"]))        # dictionary + rules cannot
+        self.assertEqual(wpa_crack.crack_mask(hs, "sos?d?d"), "sos42")     # mask (100 candidates) can
+        self.assertIsNone(wpa_crack.crack_mask(hs, "zzz?d?d", max_candidates=20))  # wrong prefix, capped
+
 
 class TestHashcatExport(unittest.TestCase):
     def test_10_hc22000_line_has_the_right_shape(self):

@@ -237,24 +237,32 @@ class MitmApp(TkApp):
                                          command=self.crack_wifi)
         self.wifi_crack_btn.grid(row=1, column=3, sticky="w", padx=(p8, 0), pady=(p8, 0))
 
-        ttk.Label(body, text="Recovered").grid(row=2, column=1, sticky="e", padx=(p12, 4), pady=(p6, 0))
+        ttk.Label(body, text="Mask (optional)").grid(row=2, column=1, sticky="e", padx=(p12, 4), pady=(p6, 0))
+        self.wifi_mask = ttk.Entry(body, width=24)
+        self.wifi_mask.grid(row=2, column=2, sticky="w", pady=(p6, 0))
+        self.wifi_mask_btn = ttk.Button(body, text="\U0001f9ee Crack (mask)", command=self.crack_wifi_mask)
+        self.wifi_mask_btn.grid(row=2, column=3, sticky="w", padx=(p8, 0), pady=(p6, 0))
+
+        ttk.Label(body, text="Recovered").grid(row=3, column=1, sticky="e", padx=(p12, 4), pady=(p6, 0))
         self.wifi_found = ttk.Entry(body, width=24)
-        self.wifi_found.grid(row=2, column=2, sticky="w", pady=(p6, 0))
+        self.wifi_found.grid(row=3, column=2, sticky="w", pady=(p6, 0))
         self.wifi_export_btn = ttk.Button(body, text="Export .hc22000", command=self.export_wifi_hc)
-        self.wifi_export_btn.grid(row=2, column=3, sticky="w", padx=(p8, 0), pady=(p6, 0))
+        self.wifi_export_btn.grid(row=3, column=3, sticky="w", padx=(p8, 0), pady=(p6, 0))
         self.wifi_connect_btn = ttk.Button(body, text="Connect", command=self.connect_wifi)
-        self.wifi_connect_btn.grid(row=2, column=4, sticky="w", padx=(p6, 0), pady=(p6, 0))
+        self.wifi_connect_btn.grid(row=3, column=4, sticky="w", padx=(p6, 0), pady=(p6, 0))
 
         ttk.Label(body, style="Helper.TLabel", wraplength=px(self.root, 760), justify="left", text=(
             "Windows can't capture a WPA2 handshake (that needs Linux + monitor mode), so Crack builds a "
             "valid handshake from the Target SSID and the hotspot passphrase — your own hotspot — then "
             "recovers it offline with the wordlist + mutation rules (rockyou at "
             "~/.cs401_voice/wordlists/rockyou.txt if present, else a small built-in list). A weak or "
-            "guessable passphrase falls; a strong random one resists. Export .hc22000 saves the handshake "
-            "for a real GPU crack in hashcat.")
-            ).grid(row=3, column=0, columnspan=6, sticky="w", pady=(p8, 0))
+            "guessable passphrase falls; a strong random one resists. Crack (mask) brute-forces a "
+            "hashcat-style pattern (?l ?u ?d ?s ?a) for structured passwords the wordlist misses — small "
+            "keyspaces only in pure Python. Export .hc22000 saves the handshake for a real GPU crack in "
+            "hashcat.")
+            ).grid(row=4, column=0, columnspan=6, sticky="w", pady=(p8, 0))
         progf = ttk.Frame(body, style="Card.TFrame")       # pack-only host (body uses grid)
-        progf.grid(row=4, column=0, columnspan=6, sticky="ew")
+        progf.grid(row=5, column=0, columnspan=6, sticky="ew")
         self.wifi_prog = self.make_progress(progf)
 
     # =============================================================== Live call panel
@@ -467,9 +475,51 @@ class MitmApp(TkApp):
         else:
             self.log(f"Crack exhausted the wordlist for '{res['ssid']}' ({res['seconds']:.1f}s) — not found.",
                      "info")
-            messagebox.showinfo("Not found", "The passphrase wasn't in the wordlist + rules. A strong, "
-                                "random passphrase resists this attack — which is the point. Drop "
-                                "rockyou.txt in ~/.cs401_voice/wordlists/ for a far bigger list.")
+            messagebox.showinfo("Not found", "The passphrase wasn't recovered. A strong, random "
+                                "passphrase resists this attack — which is the point. Drop rockyou.txt "
+                                "in ~/.cs401_voice/wordlists/ for a bigger wordlist, or try Crack (mask) "
+                                "if you know the password's structure.")
+
+    def crack_wifi_mask(self):
+        ssid, pw, mask = self.wifi_ssid.get().strip(), self.wifi_pass.get(), self.wifi_mask.get().strip()
+        if not ssid:
+            messagebox.showwarning("Pick a network", "Scan and choose the Target SSID first.")
+            return
+        if not pw:
+            messagebox.showwarning("Passphrase needed", "Enter your hotspot's passphrase so a demo "
+                                   "handshake can be built (Windows can't capture one off the air).")
+            return
+        if not mask:
+            messagebox.showwarning("Mask needed", "Enter a hashcat-style mask, e.g. sos?d?d?d?d  "
+                                   "(?l lower, ?u upper, ?d digit, ?s symbol, ?a any; ?? = a literal ?).")
+            return
+        try:
+            keyspace = wpa_crack.mask_keyspace(mask)
+        except ValueError as exc:
+            messagebox.showerror("Bad mask", str(exc))
+            return
+        # Pure-Python PBKDF2 does only a few hundred guesses/s, so a large keyspace is impractical here.
+        if keyspace > 2_000_000 and not messagebox.askyesno(
+                "Large keyspace",
+                f"This mask expands to {keyspace:,} candidates. In pure Python (PBKDF2, 4096 iterations "
+                f"per guess) that is slow — on the order of {keyspace // 700:,} seconds. For a big "
+                "keyspace, Export .hc22000 and crack on a GPU instead.\n\nRun it anyway?"):
+            return
+        self.wifi_found.delete(0, tk.END)
+        self.prog_begin(self.wifi_prog, None, "Building handshake and brute-forcing the mask ...")
+        self.set_status("Brute-forcing the Wi-Fi passphrase (mask) ...")
+        self.log(f"Mask crack of '{ssid}' with '{mask}' ({keyspace:,} candidates) ...", "step")
+        self.background(self._do_crack_mask, ssid, pw, mask, done=self._wifi_crack_done,
+                        busy=[self.wifi_mask_btn],
+                        on_finally=lambda: self.prog_end(self.wifi_prog))
+
+    def _do_crack_mask(self, ssid, passphrase, mask):
+        hs = wpa_crack.generate_handshake(ssid, passphrase)
+        self._wifi_hs = hs
+        t0 = time.perf_counter()
+        found = wpa_crack.crack_mask(
+            hs, mask, progress=lambda n: self.prog_step(self.wifi_prog, n, n, f"tried {n:,} candidates ..."))
+        return {"ssid": ssid, "found": found, "seconds": time.perf_counter() - t0}
 
     def export_wifi_hc(self):
         ssid, pw = self.wifi_ssid.get().strip(), self.wifi_pass.get()

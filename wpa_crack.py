@@ -13,6 +13,12 @@ EAPOL message. `crack()` tries a wordlist with mutation rules (capitalize / leet
 digits-and-years, e.g. summer -> Summer2024!), which is what cracks realistic passwords the
 plain word list misses.
 
+`crack_mask()` adds a hashcat-style **mask / brute-force** mode for structured passwords the
+dictionary misses (e.g. `sos?d?d?d?d?d?d?d?d` = `sos` followed by eight digits); `mask_keyspace()`
+reports how many candidates a mask expands to. WPA2's PBKDF2 (4096 iterations per guess) makes
+pure-Python brute force practical only for a SMALL keyspace - a large one is still a GPU/hashcat
+job (export the handshake with `export_hc22000()`).
+
 **Capture is out of scope on Windows.** Sniffing a real handshake needs monitor mode + a deauth,
 which the Windows Wi-Fi stack can't do (that's a Linux/Kali + USB-adapter job). So for the demo
 `generate_handshake(ssid, password)` builds a *valid* handshake from your own hotspot's SSID and
@@ -26,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import itertools
 import os
 import secrets
 from dataclasses import dataclass
@@ -191,6 +198,80 @@ def crack(hs: Handshake, words: Optional[Iterable[str]] = None, *, use_rules: bo
                 if progress:
                     progress(tried)
                 return cand
+    return None
+
+
+# --------------------------------------------------------------------------- mask / brute-force attack
+_MASK_SETS = {
+    "l": "abcdefghijklmnopqrstuvwxyz",
+    "u": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "d": "0123456789",
+    "s": " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~",
+}
+_MASK_SETS["a"] = _MASK_SETS["l"] + _MASK_SETS["u"] + _MASK_SETS["d"] + _MASK_SETS["s"]
+
+
+def parse_mask(mask: str) -> list[str]:
+    """Turn a hashcat-style mask into one character set per output position: `?l ?u ?d ?s ?a` are the
+    lowercase / uppercase / digit / special / all-of-them sets, `??` is a literal '?', and any other
+    character stands for itself. E.g. `sos?d?d` -> ['s', 'o', 's', '0-9', '0-9']. Raises ValueError on
+    an unknown `?x` token or a dangling '?'."""
+    sets: list[str] = []
+    i = 0
+    while i < len(mask):
+        c = mask[i]
+        if c != "?":
+            sets.append(c)
+            i += 1
+            continue
+        if i + 1 >= len(mask):
+            raise ValueError("mask ends with a dangling '?' (use ?? for a literal '?')")
+        token = mask[i + 1]
+        if token == "?":
+            sets.append("?")
+        elif token in _MASK_SETS:
+            sets.append(_MASK_SETS[token])
+        else:
+            raise ValueError(f"unknown mask token '?{token}' (use ?l ?u ?d ?s ?a, or ?? for a literal ?)")
+        i += 2
+    return sets
+
+
+def mask_keyspace(mask: str) -> int:
+    """How many candidate passwords `mask` expands to (the product of the per-position set sizes)."""
+    n = 1
+    for s in parse_mask(mask):
+        n *= len(s)
+    return n
+
+
+def iter_mask(mask: str) -> Iterator[str]:
+    """Yield every password `mask` matches, last position varying fastest (odometer order)."""
+    for combo in itertools.product(*parse_mask(mask)):
+        yield "".join(combo)
+
+
+def crack_mask(hs: Handshake, mask: str, *, progress: Optional[Callable[[int], None]] = None,
+               should_stop: Optional[Callable[[], bool]] = None,
+               max_candidates: Optional[int] = None) -> Optional[str]:
+    """Brute-force the handshake over a hashcat-style `mask` (e.g. `sos?d?d?d?d?d?d?d?d` = `sos` plus
+    eight digits), trying every candidate the mask generates until one reproduces the MIC. Returns the
+    password, or None if the keyspace (or `max_candidates`) is exhausted first. `progress` is called
+    with the running try-count; `should_stop` lets a GUI cancel. Each guess runs PBKDF2 (4096
+    iterations), so keep the keyspace small - see `mask_keyspace()`."""
+    tried = 0
+    for cand in iter_mask(mask):
+        if should_stop and should_stop():
+            return None
+        if max_candidates is not None and tried >= max_candidates:
+            return None
+        tried += 1
+        if progress and tried % 200 == 0:
+            progress(tried)
+        if verify(hs, cand):
+            if progress:
+                progress(tried)
+            return cand
     return None
 
 
