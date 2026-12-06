@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Secure Voice Messaging</title>
+<style>
+@page { size: A4; margin: 16mm 14mm; }
+* { box-sizing: border-box; }
+html, body { font-family: "Times New Roman", Times, serif; color: #000; }
+body { font-size: 9.6pt; line-height: 1.28; text-align: justify;
+       column-count: 2; column-gap: 7mm; }
+.fullwidth { column-span: all; text-align: center; margin-bottom: 4pt; }
+h1.title { font-size: 20pt; font-weight: bold; margin: 0 0 10pt; line-height: 1.15; }
+.authors { display: flex; justify-content: center; gap: 36pt; flex-wrap: wrap; margin-bottom: 8pt; }
+.author { text-align: center; font-size: 10pt; line-height: 1.3; }
+.author .name { font-size: 11pt; }
+.author .aff { font-style: italic; font-size: 9.2pt; }
+.abstract, .keywords { font-size: 9.2pt; }
+.abstract { margin: 0 0 4pt; }
+.abstract b, .keywords b { font-weight: bold; }
+.abstract .lead { font-weight: bold; font-style: italic; }
+.keywords { font-style: italic; margin-bottom: 8pt; }
+.keywords .lead { font-weight: bold; font-style: italic; }
+h2 { font-size: 9.6pt; font-weight: normal; font-variant: small-caps; text-align: center;
+     margin: 10pt 0 4pt; }
+h3 { font-size: 9.6pt; font-weight: normal; font-style: italic; text-align: left;
+     margin: 7pt 0 3pt; }
+p { margin: 0 0 4pt; text-indent: 12pt; }
+p.noindent, h2 + p, h3 + p { text-indent: 0; }
+ol.body, ul.body { margin: 0 0 4pt; padding-left: 16pt; }
+ol.body li, ul.body li { margin-bottom: 2pt; }
+code, .mono { font-family: "Courier New", monospace; font-size: 8.6pt; }
+.refs { column-span: none; }
+ol.reflist { font-size: 8.4pt; list-style: none; counter-reset: ref; padding-left: 0; margin: 2pt 0; line-height: 1.22; }
+ol.reflist li { counter-increment: ref; margin-bottom: 2.5pt; padding-left: 20pt; text-indent: -20pt; }
+ol.reflist li::before { content: "[" counter(ref) "]\00a0"; }
+a { color: #000; text-decoration: none; }
+sub, sup { font-size: 70%; }
+</style>
+</head>
+<body>
+
+<div class="fullwidth">
+  <h1 class="title">Secure Voice Messaging</h1>
+  <div class="authors">
+    <div class="author"><div class="name">Mohamed Wael</div>
+      <div class="aff">Faculty of Computer Science<br>October University for Modern Sciences and Arts (MSA)<br>6th of October City, Egypt<br>mohamed.wael25@msa.edu.eg</div></div>
+    <div class="author"><div class="name">Abdulaziz Ahmed Elbadawy</div>
+      <div class="aff">Faculty of Computer Science<br>October University for Modern Sciences and Arts (MSA)<br>6th of October City, Egypt<br>abdelaziz.ahmed3@msa.edu.eg</div></div>
+  </div>
+</div>
+
+<p class="abstract"><span class="lead">Abstract—</span>This report documents a three-node secure voice messaging system built to demonstrate, in a controlled academic setting, both sound cryptographic design and the concrete failure modes that arise when cryptographic parameters are chosen poorly. The system consists of a Sender, a Receiver, and a Man-in-the-Middle (MITM) interceptor communicating over a shared Wi-Fi network. Two operating modes are implemented: a full mode using layered DES, AES, and RSA-256 key wrapping with a digital signature, and a deliberately weak autokey mode with no key exchange or authentication. The report explains the network transport, the frame format, the cryptographic pipeline, the interception and ARP-spoofing techniques used by the MITM, and the cryptanalytic attacks&mdash;autokey known-plaintext recovery and RSA-256 factorization&mdash;that allow the MITM to recover, forge, and tamper with voice messages. The central finding is that strong symmetric ciphers (DES+AES) provide no protection once their session keys are wrapped in an undersized RSA key: factoring a 256-bit modulus takes seconds with a quadratic sieve, while a 2048-bit modulus remains computationally infeasible. All weak modes exist solely to be attacked for the cryptanalysis component of this project; they are not recommended practice.</p>
+
+<p class="keywords"><span class="lead">Index Terms—</span>secure voice communication, man-in-the-middle, RSA factorization, autokey cipher, ARP spoofing, voice cloning, network security, cryptanalysis</p>
+
+<h2>I. Introduction</h2>
+<p class="noindent">The goal of this project is to build a working secure voice-messaging pipeline across three laptops&mdash;a Sender, a Receiver, and a MITM/Interceptor&mdash;sharing a single Wi-Fi hotspot or LAN [1], and to use that pipeline to teach, hands-on, why key size and authentication (not merely &ldquo;using encryption&rdquo;) determine real security. Two intentionally weak primitives&mdash;256-bit RSA and an autokey cipher&mdash;are included specifically so they can be broken as part of the cryptanalysis deliverable, alongside a strong layered path (DES inside AES inside RSA-wrapped keys with a signature) that resists the same attacks [2].</p>
+
+<h2>II. Related Work</h2>
+<p class="noindent">The full mode of this system rests on public-key cryptography. RSA supplies the two roles the project uses directly&mdash;wrapping the symmetric session keys and signing each message&mdash;and the design and security of such digital-signature and public-key-authentication schemes are set out in recent surveys of the field [3]. Combining fast symmetric ciphers with RSA for key transport is a well-established hybrid pattern; recent work applies exactly an AES&ndash;DES&ndash;RSA combination to IoT and 5G/B5G security [2], and the present system follows that same structure but deliberately undersizes the RSA key so the design can be attacked. The symmetric layer is built on AES, whose structure and security were re-examined in NIST&rsquo;s recent formal review of the standard [5].</p>
+<p>The threats demonstrated here&mdash;eavesdropping, tampering, forgery, and denial of service on a voice channel&mdash;are the classic attack surface of voice-over-network systems catalogued in current security surveys [1]. At the network layer, the interceptor relies on ARP spoofing, a Layer-2 man-in-the-middle technique whose detection and prevention remain active research topics [6]; that same line of work identifies Dynamic ARP Inspection as the countermeasure that defeats it.</p>
+<p>The central cryptanalytic result depends on the cost of integer factorization. Recent authoritative accounts of factoring records and public-key key-size security [4] explain why a 256-bit modulus falls in seconds to a quadratic sieve on a laptop, while a 2048-bit modulus remains far beyond the reach of even the more powerful number field sieve&mdash;so the vulnerability is one of parameter choice, not algorithm. Finally, the forgery stage builds on modern speech technology: synthetic and cloned voices are now capable of spoofing automatic speaker-verification systems, the focus of the ASVspoof challenge series [8] and of recent audio-deepfake detection surveys [7], while robust large-scale speech recognition [9] supplies the offline transcription that drives the voice-cloning attack in this work.</p>
+
+<h2>III. System Architecture</h2>
+<p class="noindent">The three roles are implemented as separate applications: <span class="mono">sender.py</span> (Sender), <span class="mono">receiver.py</span> (Receiver), and <span class="mono">mitm.py</span> (MITM/Interceptor). Two network transports are used:</p>
+<ul class="body">
+  <li><b>TCP, port 5001:</b> a point-to-point, trusted channel used once per session for the RSA public-key exchange in full mode [3].</li>
+  <li><b>UDP broadcast, port 7000:</b> the shared voice channel. The Sender broadcasts to 255.255.255.255:7000; the Receiver and the MITM simply listen.</li>
+</ul>
+<p>The key architectural decision is that the voice channel is a broadcast medium. On a network that forwards broadcast traffic, the MITM is a purely passive listener&mdash;equivalent to radio sniffing&mdash;and never sits on the routing path. Where a network drops broadcast (common on phone hotspots and campus access points), the system falls back to an active Layer-2 attack via ARP spoofing, while the Sender and Receiver code is unchanged in either case.</p>
+
+<h2>IV. Frame Format and Protocol</h2>
+<p class="noindent">Every logical message is framed as <span class="mono">[4-byte big-endian length][JSON header][binary parts...]</span>. The JSON header is deliberately left in plaintext&mdash;it plays the role of an IP header, carrying routing metadata (<span class="mono">type, mode, from, to, msg_id, timestamp, digest, src_ip</span>) while all secret material lives in the binary parts.</p>
+<p>For broadcast delivery, each frame is split into datagrams of at most 1400 bytes (chosen to fit inside one Wi-Fi frame and avoid IP fragmentation), each prefixed with a fixed header: a 4-byte magic value, a 16-byte message ID, a chunk count, and a chunk index. The listener reassembles chunks by message ID and discards an incomplete message after 20 seconds of inactivity, refreshing that timer on every new chunk so a slow but still-progressing transfer is not dropped mid-flight.</p>
+<p>Two message modes populate the binary parts differently:</p>
+<ul class="body">
+  <li><b>Full mode:</b> <span class="mono">[enc_keys (64 B)][ciphertext][signature (32 B)]</span>&mdash;three layers plus a signature, so forgery is detectable.</li>
+  <li><b>Autokey mode:</b> <span class="mono">[ciphertext]</span> only&mdash;no keys and no signature, so forgery is undetectable.</li>
+</ul>
+
+<h2>V. Reliable Delivery over Hostile Networks</h2>
+<p class="noindent">The project requires delivering up to one-minute voice messages across real university or phone-hotspot Wi-Fi, which tends to drop broadcast traffic and rate-limit client-to-client floods. Four measures were needed to make this reliable:</p>
+<ol class="body">
+  <li><b>Unicast fallback:</b> every chunk is also sent directly to the Receiver&rsquo;s pinned IP address (sent twice for loss protection), since broadcast alone does not cross many access points. The broadcast copy is still sent, so the MITM continues to observe traffic.</li>
+  <li><b>8 kHz downsampling:</b> audio is downsampled once, at the Sender&rsquo;s single audio entry point, from 44.1 kHz to telephone-grade 8 kHz. This cuts a 60-second message from roughly 5.3 MB (about 3,780 datagrams) to roughly 0.96 MB (about 690 datagrams), small enough for lossy access points to deliver completely. The standard WAV header is preserved, so the autokey attack of Section VIII still applies at the new sample rate.</li>
+  <li><b>Per-burst pacing:</b> rather than pausing after every chunk (which rounds up to the OS timer tick and can stretch a send past the Receiver&rsquo;s 20-second reassembly window), the sender pauses once per 64-chunk burst, independent of timer granularity.</li>
+  <li><b>Retry on a full send buffer:</b> UDP sockets are given a 4 MB send buffer, and a transient &ldquo;buffer busy&rdquo; error from the OS triggers a short wait and retry, up to 20 attempts, rather than silently dropping the chunk. This was the actual root cause of long messages previously failing to arrive in full.</li>
+</ol>
+<p>A related implementation detail: a UDP socket bound to a specific unicast address does not receive limited broadcast traffic on Windows&mdash;only a socket bound to the wildcard address does. Both the Receiver&rsquo;s and the MITM&rsquo;s listeners therefore bind to the wildcard address with address reuse enabled, which also allows a MITM running on the same machine as the Receiver to see broadcast traffic directly, without a loopback relay.</p>
+
+<h2>VI. Cryptography &mdash; Full Mode</h2>
+<p class="noindent">Full mode applies three sequential layers plus a signature [2]:</p>
+<ol class="body">
+  <li><b>DES-CBC:</b> a random 8-byte key and IV encrypt the raw WAV audio.</li>
+  <li><b>AES-CBC:</b> a random 16-byte key encrypts the DES output again [5].</li>
+  <li><b>RSA-256 key wrap:</b> the DES and AES keys are each wrapped in a PKCS#1 v1.5 block using the Receiver&rsquo;s public key (two 64-byte blocks, since a 256-bit modulus holds only about 21 bytes per block).</li>
+  <li><b>Signature:</b> a SHA-256 digest is computed over the signed metadata, the wrapped keys, and the ciphertext, and signed with the Sender&rsquo;s private key using a raw RSA signature over the first 64 bits of that digest (a simplified, academic substitute for a standard signature scheme [3], chosen because standard padding schemes do not fit a 256-bit key).</li>
+</ol>
+<p>On receipt, the Receiver reverses the process and verifies first: it recomputes the digest and checks the signature against the Sender&rsquo;s pinned public key before unwrapping the session keys and decrypting. Any signature mismatch, wrong recipient, or decryption error is reported as tampered rather than trusted.</p>
+
+<h2>VII. MITM Interception Techniques</h2>
+<h3>A. Passive Broadcast Sniffing</h3>
+<p class="noindent">Because the voice channel is UDP broadcast, the MITM can simply run its own listener on port 7000 and receive every datagram like any other device on the network. Two capabilities go beyond passive listening: (1) a subnet sweep over TCP port 5001 that sends a public-key request to every host, identifying the Receiver with no prior knowledge; and (2) forged frames that set the <span class="mono">src_ip</span> header field to the Sender&rsquo;s real address, so a forged message displays as if it came from the Sender&rsquo;s machine&mdash;though, as Section IX explains, this field is cosmetic and does not affect trust decisions.</p>
+<h3>B. ARP Spoofing (Broadcast-Dropping Networks)</h3>
+<p class="noindent">When the network forwards unicast but drops broadcast&mdash;true of many phone hotspots and campus access points&mdash;passive sniffing sees nothing, because the Sender&rsquo;s unicast fallback reaches the Receiver without ever reaching the MITM. The system falls back to a transparent Layer-2 man-in-the-middle [6]:</p>
+<ol class="body">
+  <li><b>Host discovery:</b> a unicast ICMP ping sweep of the subnet populates the OS ARP table, which is then parsed to find live hosts; a full ARP broadcast sweep is avoided because it is exactly the traffic pattern these networks rate-limit.</li>
+  <li><b>ARP poisoning:</b> forged ARP replies are sent every 1.5 seconds to each victim, each claiming the other victim&rsquo;s IP address resolves to the MITM&rsquo;s own MAC address.</li>
+  <li><b>Capture and relay:</b> redirected frames addressed to the MITM&rsquo;s MAC are captured, their payload is fed into the interception pipeline, and the frame is then re-addressed to the genuine destination MAC and resent, so both victims remain connected and unaware while all of their traffic&mdash;including the trusted TCP key exchange&mdash;passes through the MITM.</li>
+  <li><b>Restoration:</b> closing the MITM re-asserts the correct ARP mappings so the network heals; this runs automatically when the MITM window is closed, even mid-attack.</li>
+</ol>
+<p>This technique requires administrator privileges and a packet-capture driver, and is defeated by network equipment that performs Dynamic ARP Inspection [6]. Broadcast sniffing remains the default path; ARP spoofing is the fallback.</p>
+
+<h2>VIII. Cryptanalysis</h2>
+<h3>A. Breaking Autokey Mode</h3>
+<p class="noindent">The autokey cipher is broken with a known-plaintext attack: every recording begins with a standard 44-byte PCM WAV header that is fully predictable from the ciphertext length and a guessed sample rate, giving 44 known plaintext bytes. For a guessed keyword length, the keyword bytes are recovered directly by subtracting the known header bytes from the corresponding ciphertext bytes; the guess is verified by checking that the recovered keyword reproduces the entire 44-byte header, which a wrong keyword length cannot do because later bytes are chained through previously recovered plaintext. Trying every common sample rate against every keyword length up to 32 characters recovers the keyword and yields a clean sample of the Sender&rsquo;s real voice.</p>
+<h3>B. Attacking the Symmetric Layer &mdash; and Why It Fails</h3>
+<p class="noindent">Direct attacks on the DES+AES payload do not succeed: attempting to unwrap the RSA-wrapped session keys with the MITM&rsquo;s own private key fails, because they were wrapped with the Receiver&rsquo;s public key. Statistical analysis of the ciphertext (Shannon entropy, chi-square against a uniform distribution, and a scan for WAV file markers) shows no detectable structure. A brute-force feasibility estimate against the combined DES+AES keyspace (on the order of 2<sup>183</sup> keys) returns a time requirement many multiples of the age of the universe. The symmetric layer itself is not the weak point.</p>
+<h3>C. Breaking Full Mode &mdash; Factoring RSA-256</h3>
+<p class="noindent">The actual break targets the RSA key that wraps the session keys, not the symmetric ciphers. The Receiver&rsquo;s public modulus is retrieved over the trusted TCP channel (public by definition). A 256-bit modulus is then factored using a quadratic sieve [4], which completes in seconds on an ordinary laptop (falling back to a pure Pollard-rho implementation if the sieve tool is unavailable). From the two prime factors, the private exponent and the full private key are reconstructed, which allows the session keys to be unwrapped and the original audio recovered.</p>
+<p>The reason this succeeds while the symmetric layer remains secure is key size, not algorithm weakness: a 256-bit modulus (about 77 decimal digits) falls well within the practical range of the quadratic sieve, whose cost grows sub-exponentially in the size of the modulus. A real-world 2048-bit modulus (about 617 decimal digits) is far outside that range even for the more powerful number field sieve [4], which is why 2048-bit RSA remains secure while this project&rsquo;s 256-bit RSA is a deliberately planted weak link.</p>
+
+<h2>IX. Voice Forgery and Tampering</h2>
+<p class="noindent">Once either the autokey keyword or the RSA private key has been recovered, the MITM has both a real voice sample and the ability to re-encrypt messages that the Receiver will accept. A forged message can be produced in three ways: (1) typed text is converted to speech in the Sender&rsquo;s cloned voice using zero-shot voice cloning [7], [8], with a pitch-shifted fallback if the cloning model is unavailable; (2) a recorded utterance is transcribed to text with an offline speech-to-text model [9] and then fed through the same cloning path; or (3) previously recovered genuine audio is re-sent unchanged, or re-sent with short sections replaced by an audible tone to demonstrate detectable tampering. In full mode, forged or tampered audio must be re-sealed with the Receiver&rsquo;s real public key (so it still decrypts and plays) but can only be signed with the MITM&rsquo;s own private key, since the Sender&rsquo;s private key is never available to it.</p>
+<p>Separately, the MITM can deny service without ever being on the routing path: since a broadcast packet cannot be deleted in flight, the MITM instead floods garbage chunks that reuse the victim&rsquo;s message ID, so the Receiver&rsquo;s reassembly buffer ends up with a mix of real and garbage data and fails to parse. While flooding, the MITM simultaneously retains every genuine chunk for itself, so it recovers the full message before the Receiver is left with only static.</p>
+
+<h2>X. Tamper and Forgery Detection</h2>
+<p class="noindent">The Receiver&rsquo;s trust model is built entirely on the signature check and a pinned public key exchanged once per Sender, with two outcomes that define the project&rsquo;s thesis:</p>
+<ul class="body">
+  <li><b>Full mode catches forgery:</b> a forged or tampered message is signed with the MITM&rsquo;s key, which does not match the Sender&rsquo;s pinned key, so it is flagged as tampered even when the underlying audio decrypts and plays correctly. The spoofed source-IP field has no bearing on this outcome&mdash;only the signature gates trust. Re-pinning a Sender&rsquo;s name under a different key is also explicitly rejected, preventing a quiet key substitution.</li>
+  <li><b>Autokey mode cannot catch forgery:</b> with no signature at all, a message recovered and re-sent by the MITM is indistinguishable from a genuine one, and the Receiver can only mark it as unverified, with an explicit note that authenticity cannot be proven.</li>
+</ul>
+<p>This contrast&mdash;strong-mode detection versus weak-mode blindness&mdash;is the central demonstration of the project: encryption alone does not provide authenticity, and a signature verified against a securely exchanged key is what allows a forgery to be caught.</p>
+
+<h2>XI. Conclusion</h2>
+<p class="noindent">This project implements a working secure voice-messaging system and, through two deliberately contrasted modes, demonstrates two independent security lessons. First, strong symmetric encryption provides no real protection if the key used to protect its session keys is undersized: a 256-bit RSA modulus falls to a quadratic sieve in seconds, while the same algorithm at 2048 bits remains infeasible to factor, showing that the vulnerability lies in parameter choice, not in RSA or DES/AES as algorithms. Second, encryption and authentication are separate properties: the autokey mode is encrypted but unauthenticated, and is therefore unable to detect replay, forgery, or voice cloning, while the signed full mode catches every such attempt even when the attacker has fully broken its confidentiality. Together, the system and its attacks provide a concrete, hands-on illustration of why both key size and message authentication are essential to real-world secure communication design.</p>
+
+<div class="refs">
+<h2>References</h2>
+<ol class="reflist">
+<li>A. Mohd Ramly, Z. W. Ng, Y. Khamayseh, C. S. C. Kwan, A. Amphawan, and T.-K. Neo, &ldquo;Review and enhancement of VoIP security: Identifying vulnerabilities and proposing integrated solutions,&rdquo; <i>J. Telecommun. Digit. Econ.</i>, vol. 12, no. 4, pp. 109&ndash;136, Dec. 2024, doi: 10.18080/jtde.v12n4.1022.</li>
+<li>A. Kumar, P. Singh, D. P. Kamble, and I. Singh, &ldquo;Hybrid cryptographic approach for strengthening IoT and 5G/B5G network security,&rdquo; <i>Sci. Rep.</i>, vol. 15, Art. no. 37971, 2025, doi: 10.1038/s41598-025-21861-2.</li>
+<li>National Institute of Standards and Technology, &ldquo;Digital Signature Standard (DSS),&rdquo; Gaithersburg, MD, USA, FIPS 186-5, Feb. 2023, doi: 10.6028/NIST.FIPS.186-5.</li>
+<li>F. Boudot, P. Gaudry, A. Guillevic, N. Heninger, E. Thom&eacute;, and P. Zimmermann, &ldquo;The state of the art in integer factoring and breaking public-key cryptography,&rdquo; <i>IEEE Secur. Privacy</i>, vol. 20, no. 2, pp. 80&ndash;86, Mar.&ndash;Apr. 2022, doi: 10.1109/MSEC.2022.3141918.</li>
+<li>N. Mouha, &ldquo;Review of the Advanced Encryption Standard,&rdquo; National Institute of Standards and Technology, Gaithersburg, MD, USA, NIST IR 8319, Jul. 2021, doi: 10.6028/NIST.IR.8319.</li>
+<li>S. M. Morsy and D. Nashat, &ldquo;D-ARP: An efficient scheme to detect and prevent ARP spoofing,&rdquo; <i>IEEE Access</i>, vol. 10, pp. 49142&ndash;49153, 2022, doi: 10.1109/ACCESS.2022.3172329.</li>
+<li>J. Yi, C. Wang, J. Tao, X. Zhang, C. Y. Zhang, and Y. Zhao, &ldquo;Audio deepfake detection: A survey,&rdquo; 2023, <i>arXiv:2308.14970</i>, doi: 10.48550/arXiv.2308.14970.</li>
+<li>X. Liu <i>et al.</i>, &ldquo;ASVspoof 2021: Towards spoofed and deepfake speech detection in the wild,&rdquo; <i>IEEE/ACM Trans. Audio, Speech, Language Process.</i>, vol. 31, pp. 2507&ndash;2522, 2023, doi: 10.1109/TASLP.2023.3285283.</li>
+<li>A. Radford, J. W. Kim, T. Xu, G. Brockman, C. McLeavey, and I. Sutskever, &ldquo;Robust speech recognition via large-scale weak supervision,&rdquo; in <i>Proc. 40th Int. Conf. Mach. Learn. (ICML)</i>, Honolulu, HI, USA, 2023, pp. 28492&ndash;28518, <i>arXiv:2212.04356</i>.</li>
+</ol>
+</div>
+
+</body>
+</html>
