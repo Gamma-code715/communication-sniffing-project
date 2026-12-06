@@ -18,7 +18,8 @@ the route). It can:
   * FORGE a LIVE call - also factor the SENDER's key, jam the real sender (ARP
     in-path), and re-voice the sender's OWN decrypted words in a clone of their
     voice, which the receiver accepts as VERIFIED (active; 3.2 Phase B2). It is a
-    delayed re-voicing (decrypt -> transcribe -> clone -> stream), not real-time.
+    delayed re-voicing: direct voice conversion (FreeVC, audio->audio) when a
+    voice reference is known, else transcribe + clone; not real-time on CPU.
 """
 
 from __future__ import annotations

@@ -15,6 +15,17 @@ Two engines, tried in this order:
 
 `mimic()` picks the best available engine and falls back automatically, so the
 app runs with or without the big model. `LAST_ENGINE` names what it used.
+
+`convert()` is a different tool for the LIVE re-voice attack: Coqui FreeVC voice
+conversion (audio -> audio) re-voices EXISTING speech in a target voice, keeping
+the words and prosody with no transcription. It ships in the same coqui-tts. The
+MITM prefers it over mimic() when it has a voice reference.
+
+Both engines run on the GPU automatically when a CUDA-enabled PyTorch is installed
+(`_pick_device`); on the usual CPU-only install they run on the CPU. Set
+CS401_DEVICE=cpu or cuda to force one. On the T1200 benchmark FreeVC re-voiced a
+3 s clip in ~0.2 s (vs ~30 s on the CPU) - the GPU turns the offline re-voice into
+a near-real-time one.
 """
 
 from __future__ import annotations
@@ -31,6 +42,23 @@ import numpy as np
 import audio_io
 
 LAST_ENGINE = ""
+LAST_DEVICE = ""        # "cuda" or "cpu": the device the last model load used
+
+
+def _pick_device() -> str:
+    """'cuda' when a CUDA-enabled PyTorch sees a GPU, else 'cpu'. CS401_DEVICE overrides
+    it ('cpu' or 'cuda'). On the usual CPU-only torch this is 'cpu' and nothing changes;
+    with a CUDA torch the models run on the GPU, where FreeVC re-voices a clip in a
+    fraction of real time instead of ~10x slower than real time on the CPU."""
+    override = os.environ.get("CS401_DEVICE", "").strip().lower()
+    if override in ("cpu", "cuda"):
+        return override
+    try:
+        torch = importlib.import_module("torch")       # dynamic: torch ships with the optional voice stack
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    except Exception:
+        return "cpu"
+
 
 # ---- fallback engine: pyttsx3 (Windows SAPI5) ----
 try:
@@ -89,12 +117,59 @@ def xtts_available() -> bool:
 
 
 def _load_xtts(log):
-    global _xtts
+    global _xtts, LAST_DEVICE
     if _xtts is None:
-        log("  Loading Coqui XTTS v2 (the first run downloads ~1.8 GB) ...", "step")
+        dev = _pick_device()
+        LAST_DEVICE = dev
+        log(f"  Loading Coqui XTTS v2 on {dev.upper()} (the first run downloads ~1.8 GB) ...", "step")
         api = importlib.import_module("TTS.api")       # dynamic: XTTS is optional
-        _xtts = api.TTS(_XTTS_MODEL, progress_bar=False)
+        _xtts = api.TTS(_XTTS_MODEL, progress_bar=False).to(dev)
     return _xtts
+
+
+# ---- voice CONVERSION engine: Coqui FreeVC (audio -> audio, no text) ----
+# Unlike XTTS (text -> speech), FreeVC re-voices EXISTING audio in a target voice, keeping the words
+# and prosody and skipping speech-to-text entirely. It ships inside the same coqui-tts package, runs
+# on CPU, and is used by the MITM's live re-voice attack (mitm_core) when a voice reference is known.
+_FREEVC_MODEL = "voice_conversion_models/multilingual/vctk/freevc24"
+_freevc = None
+_freevc_present: bool | None = None
+
+
+def freevc_available() -> bool:
+    """True if Coqui FreeVC can be used (coqui-tts installed and not forced off). Cached."""
+    global _freevc_present
+    if os.environ.get("CS401_VOICE", "").lower() == "pyttsx3":
+        return False
+    if _freevc_present is None:
+        _freevc_present = importlib.util.find_spec("TTS") is not None
+    return _freevc_present
+
+
+def _load_freevc(log):
+    global _freevc, LAST_DEVICE
+    if _freevc is None:
+        dev = _pick_device()
+        LAST_DEVICE = dev
+        log(f"  Loading Coqui FreeVC on {dev.upper()} (first run downloads the model) ...", "step")
+        api = importlib.import_module("TTS.api")
+        _freevc = api.TTS(_FREEVC_MODEL, progress_bar=False).to(dev)
+    return _freevc
+
+
+def convert(source_wav: bytes, reference_wav: bytes, log=None) -> bytes:
+    """Re-voice `source_wav` in the voice of `reference_wav` (audio -> audio, no transcription) with
+    FreeVC. Returns the converted WAV bytes; sets LAST_ENGINE. Runs on CPU."""
+    global LAST_ENGINE
+    log = log or (lambda *a, **k: None)
+    model = _load_freevc(log)
+    with tempfile.TemporaryDirectory() as d:
+        src, ref, out = Path(d) / "src.wav", Path(d) / "ref.wav", Path(d) / "out.wav"
+        src.write_bytes(source_wav)
+        ref.write_bytes(reference_wav)
+        model.voice_conversion_to_file(source_wav=str(src), target_wav=str(ref), file_path=str(out))
+        LAST_ENGINE = "FreeVC (voice conversion)"
+        return out.read_bytes()
 
 
 def _normalise_tts_text(text: str) -> str:

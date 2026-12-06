@@ -615,8 +615,21 @@ class MitmChannel:
         fg = self._forger                         # capture once: stop_forge_live may null it mid-segment
         if fg is None or len(pcm) < audio_io.FRAME_BYTES:
             return
+        seg_wav = audio_io.pcm_to_wav(pcm, audio_io.CALL_RATE)
+        ref = self.reference_for(fg.sender_name)  # the captured voice profile = the target voice
+        # PRIMARY: direct voice conversion (FreeVC) - re-voice the sender's OWN words in their voice,
+        # no transcription, keeps prosody. Needs a reference and coqui-tts (runs on CPU).
+        if ref and voice_mimic.freevc_available():
+            try:
+                self.log(f"Re-voice: converting '{fg.sender_name}'s words into their voice "
+                         f"(FreeVC, no transcription) ...", "bad")
+                fg.stream_clip(voice_mimic.convert(seg_wav, ref, log=self.log))
+                return
+            except Exception as exc:
+                self.log(f"FreeVC conversion failed ({exc}); falling back to transcribe + clone.", "warn")
+        # FALLBACK: speech-to-text, then speak the text in the cloned voice (XTTS / pyttsx3).
         try:
-            text = stt.transcribe(audio_io.pcm_to_wav(pcm, audio_io.CALL_RATE)).strip()
+            text = stt.transcribe(seg_wav).strip()
         except Exception as exc:
             self.log(f"Re-voice STT failed: {exc}", "warn")
             return
@@ -624,9 +637,7 @@ class MitmChannel:
             return
         self.log(f"Re-voice: heard '{text[:48]}' - cloning in '{fg.sender_name}'s voice ...", "bad")
         try:
-            fake = voice_mimic.mimic(text, reference_wav=self.reference_for(fg.sender_name),
-                                     log=self.log)
-            fg.stream_clip(fake)
+            fg.stream_clip(voice_mimic.mimic(text, reference_wav=ref, log=self.log))
         except Exception as exc:
             self.log(f"Re-voice clone/stream failed: {exc}", "warn")
 

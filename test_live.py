@@ -373,6 +373,61 @@ class TestRevoiceDriver(unittest.TestCase):
         self.assertEqual(len(segments), 1)                    # the drained audio became one ~4 s segment
         self.assertEqual(len(segments[0]), int(4.0 * audio_io.CALL_RATE) * 2)
 
+    def test_25_revoice_prefers_freevc_when_a_reference_exists(self):
+        # With a voice reference captured, the re-voice path uses direct voice conversion (FreeVC,
+        # audio->audio) and does NOT transcribe. Falls back to STT+clone only when VC is unavailable.
+        import stt
+        import voice_mimic
+        tmp = tempfile.mkdtemp()
+        chan = mc.MitmChannel(port=0, data_root=tmp, log=QUIET, broadcast_addr="127.0.0.1",
+                              receiver_ip="127.0.0.1", call_autoplay=False)
+        chan.add_voice_reference("Alice", audio_io.make_tone(seconds=1.0, rate=16000))   # a profile
+        clips, got = [], {}
+        chan._forger = type("FF", (), {"sender_name": "Alice",
+                                       "stream_clip": lambda _s, w: clips.append(w)})()
+        ofa, oconv, ostt = voice_mimic.freevc_available, voice_mimic.convert, stt.transcribe
+        voice_mimic.freevc_available = lambda: True
+        voice_mimic.convert = lambda src, ref, **k: (got.update(src=src, ref=ref),
+                                                     audio_io.make_tone(seconds=0.1, rate=16000))[1]
+        def _no_stt(wav):
+            raise AssertionError("STT must not run when FreeVC converts directly")
+        stt.transcribe = _no_stt
+        try:
+            chan._revoice_segment(bytes(audio_io.FRAME_BYTES * 10))
+        finally:
+            voice_mimic.freevc_available, voice_mimic.convert, stt.transcribe = ofa, oconv, ostt
+        self.assertEqual(len(clips), 1)                   # converted + streamed, no STT
+        self.assertIn("ref", got)                         # used the voice profile as the target voice
+
+
+class TestDeviceSelection(unittest.TestCase):
+    """voice_mimic runs the voice models on the GPU when a CUDA torch is present, on the CPU
+    otherwise, and CS401_DEVICE overrides the choice. Device-free: only the selection logic is
+    checked (no model is loaded)."""
+
+    def test_27_cs401_device_override_wins(self):
+        import os
+        from unittest import mock
+        import voice_mimic
+        with mock.patch.dict(os.environ, {"CS401_DEVICE": "cpu"}):
+            self.assertEqual(voice_mimic._pick_device(), "cpu")
+        with mock.patch.dict(os.environ, {"CS401_DEVICE": "cuda"}):
+            self.assertEqual(voice_mimic._pick_device(), "cuda")
+
+    def test_28_auto_matches_torch_availability(self):
+        import os
+        from unittest import mock
+        import voice_mimic
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CS401_DEVICE", None)          # restored on exit by patch.dict
+            dev = voice_mimic._pick_device()
+        self.assertIn(dev, ("cpu", "cuda"))
+        try:
+            import torch
+            self.assertEqual(dev, "cuda" if torch.cuda.is_available() else "cpu")
+        except Exception:
+            self.assertEqual(dev, "cpu")                  # no torch -> CPU
+
 
 if __name__ == "__main__":
     unittest.main()
