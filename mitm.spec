@@ -16,16 +16,24 @@ datas, binaries, hiddenimports = [], [], []
 # npcap driver installed on the MITM at runtime; scapy alone cannot send/sniff L2.
 # "whisper" (+ tiktoken) is the speech-to-text for Record & forge; it reuses torch and
 # downloads its ~75 MB model on first use, like XTTS.
-for pkg in ("torch", "torchaudio", "torchcodec", "TTS", "trainer",
-            "ko_speech_tools", "num2words", "tokenizers", "scapy", "whisper", "tiktoken"):
+def _collect(pkg):
+    d, b, h = collect_all(pkg)
+    datas.extend(d)
+    binaries.extend(b)
+    hiddenimports.extend(h)
+
+# Required: the MITM cannot run without these, so a failure here must FAIL the build loudly
+# (not silently ship an exe that launches and then dies the first time voice features load).
+for pkg in ("torch", "torchaudio", "TTS"):
+    _collect(pkg)
+
+# Optional extras: skip any that are absent from a leaner build env (e.g. a CUDA venv).
+for pkg in ("torchcodec", "trainer", "ko_speech_tools", "num2words",
+            "tokenizers", "scapy", "whisper", "tiktoken"):
     try:
-        d, b, h = collect_all(pkg)
-    except Exception as exc:        # optional extra not in this build env (e.g. a GPU venv) -> skip it
+        _collect(pkg)
+    except Exception as exc:
         print(f"[mitm.spec] skipping optional package {pkg!r}: {exc}")
-        continue
-    datas += d
-    binaries += b
-    hiddenimports += h
 
 hiddenimports += collect_submodules("Crypto")
 hiddenimports += collect_submodules("primefac")   # lazy import in factoring.py (RSA fallback)
