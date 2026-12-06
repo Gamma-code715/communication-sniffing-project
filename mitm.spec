@@ -18,7 +18,11 @@ datas, binaries, hiddenimports = [], [], []
 # downloads its ~75 MB model on first use, like XTTS.
 for pkg in ("torch", "torchaudio", "torchcodec", "TTS", "trainer",
             "ko_speech_tools", "num2words", "tokenizers", "scapy", "whisper", "tiktoken"):
-    d, b, h = collect_all(pkg)
+    try:
+        d, b, h = collect_all(pkg)
+    except Exception as exc:        # optional extra not in this build env (e.g. a GPU venv) -> skip it
+        print(f"[mitm.spec] skipping optional package {pkg!r}: {exc}")
+        continue
     datas += d
     binaries += b
     hiddenimports += h

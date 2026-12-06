@@ -401,6 +401,20 @@ forge and also shows the transcription. The cloned voice sample is the `recovere
 either an autokey crack (section 5) or an RSA break (section 6b), so it works in both modes.
 Whisper is imported lazily, so the rest of the MITM runs without it.
 
+## 7d. Live re-voicing — FreeVC voice conversion + GPU
+
+For the **live-call** forgery (UPGRADE_PLAN §3.2 B2 / §3.8) the MITM re-voices the sender's
+**own decrypted words**, not typed or re-spoken text. `mitm_core._revoice_segment` prefers
+**Coqui FreeVC** voice conversion (`voice_mimic.convert`, audio → audio): it maps the decrypted
+call audio into the sender's voice **directly**, keeping the words and prosody with **no
+speech-to-text step**, and falls back to transcribe (Whisper) → XTTS clone only when FreeVC is
+unavailable or fails. Both FreeVC and XTTS load on the **GPU** automatically when a CUDA-enabled
+PyTorch is installed (`voice_mimic._pick_device`; `CS401_DEVICE=cpu|cuda` overrides); on a
+CPU-only install they run as before. On the project's NVIDIA T1200, FreeVC re-voices a 3 s clip
+in **~0.2 s** (vs **~30 s** on CPU, ≈140×, ~1.5 GB VRAM), turning the re-voice from an offline
+step into a **near-real-time** one. A CUDA build of the MITM exe (built from a CUDA venv) bundles
+the GPU runtime; the Sender/Receiver exes stay lite and torch-free.
+
 ---
 
 ## 8. How the connection jamming is done

@@ -70,6 +70,18 @@ IF THE ARP-SPOOF INTERCEPT SHOWS NOTHING
     there is no software fix for that - use a home Wi-Fi router instead.
 
 
+GPU ACCELERATION (this MITM build)
+----------------------------------
+  This MITM is built with CUDA support. If the attacker laptop has an NVIDIA GPU
+  (plus its driver), the voice cloning / re-voicing runs on the GPU automatically and
+  is far faster - a few-second clip re-voices in a fraction of a second instead of tens
+  of seconds. With no NVIDIA GPU it falls back to the CPU on its own; nothing to set.
+  Force the CPU with the environment variable  CS401_DEVICE=cpu .
+
+  In a live call, "Forge live call" re-voices the SENDER's OWN words in their voice with
+  FreeVC voice conversion (no transcription step); on a GPU this is close to real time.
+
+
 FIRST-TIME NOTES
 ----------------
   * Windows SmartScreen may warn (the .exe is unsigned): "More info" -> "Run anyway".

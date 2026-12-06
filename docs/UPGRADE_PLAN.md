@@ -37,6 +37,7 @@ concrete crypto consequence (periodic rekeying) detailed in §3.2.1.
 | **Voice mimic from the stream** | ✅ Done — per-sender rolling voice profile (30 s) accumulated from every cracked message; clone uses it | None (stream feed hooks the same API in §3.2) | — |
 | **yafu quadratic sieve breaks RSA** | ✅ Already implemented | None | — |
 | **AI voice mimic of the sender** | ✅ Already implemented (XTTS v2) | None (minor streaming tweak) | — |
+| **Direct voice conversion + GPU** | ✅ DONE (§3.8) — FreeVC audio→audio re-voice (keeps the words/prosody, **no STT**) preferred in the B2 live forge; FreeVC/XTTS auto-use a CUDA GPU (~140× on the T1200); CUDA MITM exe + GPU source runtime | None | — |
 
 ---
 
@@ -189,6 +190,9 @@ replaces the session entirely.
   high-fidelity mode.
 - **Recommendation:** default to **zero-shot cloning with a rolling stream reference** (feasible, no
   training); offer offline fine-tune / RVC as an optional high-quality mode.
+- **Update (done):** the live re-voice now also uses **FreeVC direct voice conversion** (audio → audio,
+  no STT) as its preferred path when a reference exists, and the voice models use the **GPU** when one is
+  present — see **§3.8**.
 - **Tests:** clone similarity (subjective + a speaker-similarity score) as reference length grows
   (3/10/30 s); clone from a stream-captured reference; synthesis latency (matters for the live forgery).
 
@@ -197,6 +201,35 @@ replaces the session entirely.
   modulus and decrypt (tested: `test_16`, `test_factoring.py`). Keep RSA in the live design so yafu
   always has a target.
 - **AI voice mimic:** `voice_mimic.py` (XTTS v2) already clones the Sender's voice (tested: `test_5`).
+
+### 3.8 Direct voice conversion (FreeVC) + GPU acceleration  *(enhancement, done)*
+- **Goal:** make the live re-voice (B2) higher-fidelity and, on a GPU, near-real-time.
+- **What changed:**
+  - **FreeVC voice conversion (audio → audio).** The B2 re-voice loop now **prefers** Coqui **FreeVC**
+    when it has a voice reference: it re-voices the sender's **decrypted words directly in the sender's
+    voice**, keeping the real words and prosody with **no speech-to-text step** — removing the biggest
+    error source (Whisper mis-hearing noisy call audio). It falls back to the transcribe → XTTS clone
+    path when FreeVC is unavailable or fails. FreeVC ships in the same `coqui-tts`; added
+    `voice_mimic.convert()` / `freevc_available()` and wired `mitm_core._revoice_segment` to try it first.
+  - **Automatic GPU use.** Both voice engines (FreeVC and XTTS) load on the **GPU** when a CUDA-enabled
+    PyTorch is installed (`voice_mimic._pick_device`; `CS401_DEVICE=cpu|cuda` overrides). CPU-only
+    installs are unchanged (device resolves to `cpu`).
+- **Measured on the project laptop (NVIDIA T1200, 4 GB):** FreeVC re-voiced a 3.0 s clip in **~0.21 s on
+  CUDA** vs **~29.8 s on CPU** (≈140×), peak **~1.5 GB VRAM**; model load ~9–13 s once per session. So on
+  CPU FreeVC is a **quality** upgrade only (still offline); **on the GPU it is also a latency upgrade** —
+  conversion is no longer the bottleneck, leaving only the few seconds of audio deliberately buffered per
+  segment, i.e. **near-real-time re-voicing**.
+- **Packaging / running on the GPU:**
+  - A **CUDA build of the MITM exe** is produced by building `mitm.spec` from a CUDA venv (torch
+    `+cuXXX`); it bundles the CUDA runtime DLLs (adds ~2–3 GB, NVIDIA-only; still falls back to CPU where
+    no GPU is present). The Sender/Receiver exes stay lite/portable (they never import torch). `mitm.spec`
+    now skips any optional collect target absent from a leaner build env.
+  - To **run from source on the GPU**, use a venv whose torch is the CUDA build
+    (`pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu124`) plus the app deps
+    (`coqui-tts`, `scapy`, `faster-whisper`, `pyttsx3`, `sounddevice`, `pycryptodome`, `primefac`, …);
+    FreeVC/XTTS then use the GPU automatically.
+- **Tests:** `test_25` (FreeVC preferred when a reference exists; no STT), `test_27` / `test_28` (device
+  selection). Full suite **87 tests** green.
 
 ---
 
@@ -258,8 +291,12 @@ replaces the session entirely.
      decrypts the real call → STT → clones each segment in the sender's voice (the rolling voice
      profile, seeded from the live call) → streams it, so the receiver hears only a VERIFIED forgery.
      A "Forge live call" control in `mitm.py`; 3 tests. Honest delayed re-voicing, not real-time.
+   - ✅ **Enhancement (done):** the re-voice now **prefers FreeVC** direct voice conversion (keeps the
+     words/prosody, **no STT**) with the STT→XTTS clone as fallback, and the voice models use the **GPU**
+     when present — **near-real-time on the T1200** (§3.8).
 
-> Every plan item is complete: 1–5 and §3.2 (Phase A + B1 + B2). The whole upgrade is implemented.
+> Every plan item is complete: 1–5 and §3.2 (Phase A + B1 + B2), plus the FreeVC / GPU enhancement
+> (§3.8). The whole upgrade is implemented.
 
 ---
 
