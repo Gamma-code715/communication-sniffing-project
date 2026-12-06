@@ -156,6 +156,8 @@ class CallReceiver:
         self.waiting = 0                      # audio frames seen before their epoch's rekey arrived
         self.bad = 0                          # frames that failed MAC/decrypt
         self._audio_ok = False
+        self.decrypt = True                   # False = play the RAW ciphertext (noise) instead of decrypting
+        self.encrypted = 0                    # ciphertext frames played while decryption is off (demo)
 
     @property
     def active(self) -> bool:
@@ -184,7 +186,14 @@ class CallReceiver:
     def status(self) -> dict:
         return {"sender": self.sender_name, "epoch": self.epoch,
                 "played": self.player.played, "lost": self.player.lost,
-                "waiting": self.waiting, "bad": self.bad}
+                "waiting": self.waiting, "bad": self.bad,
+                "decrypt": self.decrypt, "encrypted": self.encrypted}
+
+    def set_decrypt(self, on: bool) -> None:
+        """Switch between playing the DECRYPTED call (on, normal) and the RAW encrypted audio (off) - a
+        demo that the live stream is only noise without the session keys. The legitimate receiver can
+        flip to decryption at any moment; frames keep arriving and being verified either way."""
+        self.decrypt = on
 
     # -- internals ---------------------------------------------------------
     def _on_datagram(self, data: bytes, src) -> None:
@@ -221,6 +230,12 @@ class CallReceiver:
             self.node.log(f"LIVE call from '{name}' - rekey epoch {epoch} VERIFIED.", "ok")
 
     def _handle_audio(self, epoch: int, seq: int, frame: bytes) -> None:
+        if not self.decrypt:                     # demo: play the raw ciphertext (noise), no keys needed
+            body_ct = frame[8:-16]               # between the 8-byte nonce and the 16-byte MAC
+            if len(body_ct) == audio_io.FRAME_BYTES:
+                self.encrypted += 1
+                self.player.push(seq, body_ct)
+            return
         keys = self._keys.get(epoch)
         if keys is None:
             self.waiting += 1                    # joined before this epoch's rekey (3.2.1)

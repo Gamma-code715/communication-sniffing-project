@@ -207,6 +207,25 @@ class TestCallReceiver(unittest.TestCase):
         self.rx.stop()
         self.assertIsNone(self.bob.channel.on_datagram)             # unhooked on hang up
 
+    def test_29_listen_encrypted_then_start_decryption(self):
+        # Demo at the receiver: with decryption OFF it plays the RAW ciphertext (noise) and decodes
+        # nothing; clicking "Start live decryption" (set_decrypt True) decodes normally.
+        des, aes = cl.new_session_keys()
+        mac = cl.derive_mac_key(des, aes)
+        self.rx._on_datagram(self._rekey_dg(1, des, aes), ("x", 1))   # keys arrive (receiver is legit)
+        self.rx.set_decrypt(False)                                    # the "listen encrypted" option
+        frame = _audio_dg(des, aes, mac, 1, 0)
+        self.rx._on_datagram(frame, ("x", 1))
+        self.assertEqual(self.rx.encrypted, 1)                        # a ciphertext frame was played
+        self.assertEqual(self.rx.bad, 0)                              # nothing was decoded/failed
+        ciphertext = L.parse_voice(frame)[3][8:-16]                   # raw bytes between nonce and MAC
+        self.assertNotEqual(ciphertext, PCM)                          # really is ciphertext, not plaintext
+        self.assertEqual(self.rx.player._next_block(), ciphertext)    # and that noise is what played
+        self.rx.set_decrypt(True)                                     # the "Start live decryption" button
+        self.rx._on_datagram(_audio_dg(des, aes, mac, 1, 1), ("x", 1))
+        self.assertEqual(self.rx.player._next_block(), PCM)           # now the decrypted audio plays
+        self.assertEqual(self.rx.bad, 0)
+
 
 class TestLatency(unittest.TestCase):
     def test_14_one_frame_under_50ms(self):

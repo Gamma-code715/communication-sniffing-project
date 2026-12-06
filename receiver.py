@@ -90,6 +90,17 @@ class ReceiverApp(TkApp):
         self.end_call_btn = ttk.Button(body, text="End call", command=self._toggle_call_listen,
                                        state="disabled")
         self.end_call_btn.pack(anchor="w", pady=(px(self.root, 8), 0))
+        # Demo option: hear that the call is only noise without the keys, then reveal the decrypted audio.
+        cf = ttk.Frame(body)
+        cf.pack(anchor="w", pady=(px(self.root, 6), 0))
+        self.call_encrypted = tk.BooleanVar(value=False)
+        self.encrypted_chk = ttk.Checkbutton(cf, text="Listen to the raw encrypted audio (no decryption)",
+                                              variable=self.call_encrypted,
+                                              command=self._on_encrypted_toggle, state="disabled")
+        self.encrypted_chk.pack(side="left")
+        self.decrypt_btn = ttk.Button(cf, text="Start live decryption",
+                                      command=self._start_decryption, state="disabled")
+        self.decrypt_btn.pack(side="left", padx=(px(self.root, 8), 0))
 
         # ---- Inbox
         wrap, body = self.section(main, "Inbox")
@@ -145,6 +156,7 @@ class ReceiverApp(TkApp):
             try:
                 self.call_rx = live_call.CallReceiver(self.node)
                 self.call_rx.start()
+                self._apply_call_mode()
                 self._call_listening = True
             except Exception as exc:                               # call channel optional; never block
                 self.log(f"Live-call channel unavailable: {exc}", "warn")
@@ -168,6 +180,8 @@ class ReceiverApp(TkApp):
         self.forget_btn.config(state=tk.NORMAL)
         if self._call_listening:
             self.end_call_btn.config(state=tk.NORMAL)
+            self.encrypted_chk.config(state=tk.NORMAL)
+            self.decrypt_btn.config(state=tk.NORMAL)
         self._refresh_contacts()
         self._call_tick()
 
@@ -181,27 +195,56 @@ class ReceiverApp(TkApp):
                 self.call_rx = None
             self._call_listening = False
             self.end_call_btn.config(text="Listen for calls")
+            self.encrypted_chk.config(state="disabled")
+            self.decrypt_btn.config(state="disabled")
             self.call_banner.config(text="Call ended - not listening on the call channel.",
                                     bg="#0B0D11", fg="#8A93A3")
         else:
             try:
                 self.call_rx = live_call.CallReceiver(self.node)
                 self.call_rx.start()
+                self._apply_call_mode()
             except Exception as exc:
                 self.log(f"Could not start listening for calls: {exc}", "warn")
                 return
             self._call_listening = True
             self.end_call_btn.config(text="End call")
+            self.encrypted_chk.config(state=tk.NORMAL)
+            self.decrypt_btn.config(state=tk.NORMAL)
             self.call_banner.config(text="Listening on the call channel.", bg="#0B0D11", fg="#8A93A3")
+
+    def _apply_call_mode(self):
+        """Push the current demo mode (encrypted vs decrypting) to the live receiver."""
+        if self.call_rx:
+            self.call_rx.set_decrypt(not self.call_encrypted.get())
+
+    def _on_encrypted_toggle(self):
+        self._apply_call_mode()
+        if self.call_encrypted.get():
+            self.log("Playing the RAW ENCRYPTED call audio (noise) - decryption is OFF.", "warn")
+        else:
+            self.log("Live decryption ON - playing the decrypted call.", "ok")
+
+    def _start_decryption(self):
+        """The button: turn decryption on and reveal the clear audio."""
+        self.call_encrypted.set(False)
+        self._apply_call_mode()
+        self.log("Live decryption started - playing the decrypted call.", "ok")
 
     def _call_tick(self):
         rx = self.call_rx
         if self._call_listening and rx and rx.active:
             s = rx.status()
-            self.call_banner.config(
-                bg=STATUS_COLORS.get(STATUS_VERIFIED, MUTED), fg="#0A0E14",
-                text=f"● LIVE call from '{s['sender']}' - VERIFIED (epoch {s['epoch']}).  "
-                     f"{s['played']} frames played, {s['lost']} lost.")
+            if not s["decrypt"]:
+                self.call_banner.config(
+                    bg="#3A1D1D", fg="#FF6B6B",
+                    text=f"● LIVE call from '{s['sender']}' - playing the RAW ENCRYPTED audio "
+                         f"({s['encrypted']} frames of noise). Click \"Start live decryption\".")
+            else:
+                self.call_banner.config(
+                    bg=STATUS_COLORS.get(STATUS_VERIFIED, MUTED), fg="#0A0E14",
+                    text=f"● LIVE call from '{s['sender']}' - VERIFIED (epoch {s['epoch']}).  "
+                         f"{s['played']} frames played, {s['lost']} lost.")
         if self.node:
             self.root.after(500, self._call_tick)
 

@@ -1,3 +1,7 @@
 # A virtual environment is machine-specific (absolute paths + native wheels) and must never be
 # committed or copied between devices. Recreate it per device with setup.ps1 / requirements.txt.
 .venv/
+
+# Python bytecode - regenerated from the .py files on every run; never belongs in the repo.
+__pycache__/
+*.pyc
