@@ -121,14 +121,17 @@ class MitmApp(TkApp):
         self.arp_sender_ip.pack(side="left", padx=(0, 8))
         self.arp_scan_btn = ttk.Button(sp, text="\U0001f50e ARP-scan hosts", command=self.arp_scan)
         self.arp_scan_btn.pack(side="left", padx=(0, 8))
+        self.scan_sender_btn = ttk.Button(sp, text="\U0001f50e Scan for sender", command=self.scan_senders)
+        self.scan_sender_btn.pack(side="left", padx=(0, 8))
         self.arp_start_btn = ttk.Button(sp, text="Start ARP-spoof", command=self.start_arp)
         self.arp_start_btn.pack(side="left")
         self.arp_stop_btn = ttk.Button(sp, text="Stop", command=self.stop_arp, state="disabled")
         self.arp_stop_btn.pack(side="left", padx=(6, 0))
         ttk.Label(body, style="Helper.TLabel", text=(
             "ARP-spoof puts this laptop in the path to intercept when broadcast is dropped. "
-            "ARP-scan lists live devices so you can pick the Sender; the Receiver is the 'Receiver "
-            "IP' field above (or Scan for receiver). Needs npcap installed and run as administrator.")
+            "ARP-scan lists all live devices, or Scan for sender names the CS401 peers; pick the Sender. "
+            "The Receiver is the 'Receiver IP' field above (or Scan for receiver). Needs npcap installed "
+            "and run as administrator.")
             ).grid(row=4, column=0, columnspan=6, sticky="w", pady=(px(self.root, 4), 0))
 
         # ---- Active attack (left)
@@ -624,6 +627,15 @@ class MitmApp(TkApp):
             return
         self.background(self.chan.discover_receivers, done=self._scan_done, busy=[self.scan_btn])
 
+    def scan_senders(self):
+        # Same subnet key-exchange sweep as Scan for receiver - every CS401 peer answers pubkey_request -
+        # but this one fills the Sender IP. If several peers answer, pick the sender from the dropdown.
+        if not self.chan:
+            messagebox.showinfo("Start first", "Press Start sniffing before scanning the network.")
+            return
+        self.background(self.chan.discover_receivers, done=self._scan_sender_done,
+                        busy=[self.scan_sender_btn])
+
     def start_arp(self):
         if not self.chan:
             messagebox.showwarning("Not sniffing", "Press Start sniffing first.")
@@ -679,6 +691,18 @@ class MitmApp(TkApp):
         lines = "\n".join(f"  {f['name']}  -  {f['ip']}  -  {f['fingerprint']}" for f in found)
         messagebox.showinfo("Receiver found", f"Filled Receiver IP with {first['ip']}.\n\n"
                             f"Hosts answering the key-exchange port:\n{lines}")
+
+    def _scan_sender_done(self, found):
+        if not found:
+            messagebox.showinfo("Scan for sender",
+                                "No peer answered on your subnet. Make sure the sender app is started "
+                                "and on the same hotspot.")
+            return
+        self.arp_sender_ip["values"] = [f["ip"] for f in found]
+        self.arp_sender_ip.set(found[0]["ip"])
+        lines = "\n".join(f"  {f['name']}  -  {f['ip']}  -  {f['fingerprint']}" for f in found)
+        messagebox.showinfo("Peers found", f"Set Sender IP to {found[0]['ip']}. If more than one peer "
+                            f"answered, pick the SENDER from the Sender IP dropdown:\n\n{lines}")
 
     # ================================================================ start
     def start(self):
