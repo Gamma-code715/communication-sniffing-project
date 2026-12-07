@@ -243,8 +243,9 @@ class MicStream:
                  on_error=None):
         self.on_frame = on_frame
         self.on_error = on_error         # called once with the first frame error, so a dead call isn't silent
-        self.rate = rate
-        self.blocksize = max(1, int(frame_samples))
+        self.rate = rate                 # the call's WIRE rate - every frame is emitted at this rate
+        self.frame_samples = max(1, int(frame_samples))
+        self._cap_rate = rate            # the actual capture rate (differs when the mic rejects CALL_RATE)
         self._stream = None
         self._reported = False
 
@@ -254,13 +255,33 @@ class MicStream:
 
     def start(self) -> None:
         snd = _require_sd()
-        self._stream = snd.InputStream(samplerate=self.rate, channels=1, dtype="int16",
-                                       blocksize=self.blocksize, callback=self._callback)
+        # Capture at CALL_RATE when the mic supports it, otherwise at the device's own rate and resample
+        # each block to CALL_RATE. Some mics reject 16 kHz, which used to make the WHOLE call fail to
+        # start (sd.InputStream raised) even though message recording worked - because Recorder captures
+        # at the device's native rate. Pick a rate the device accepts so a call never dies on this.
+        self._cap_rate = self.rate
+        try:
+            snd.check_input_settings(samplerate=self.rate, channels=1, dtype="int16")
+        except Exception:
+            try:
+                self._cap_rate = int(snd.query_devices(kind="input")["default_samplerate"])
+            except Exception:
+                self._cap_rate = 44100
+        blocksize = max(1, round(self._cap_rate * self.frame_samples / self.rate))   # ~FRAME_MS per block
+        self._stream = snd.InputStream(samplerate=self._cap_rate, channels=1, dtype="int16",
+                                       blocksize=blocksize, callback=self._callback)
         self._stream.start()
 
     def _callback(self, indata, _frames, _time, _status):
         try:
-            self.on_frame(indata.tobytes())          # (blocksize, 1) int16 -> mono PCM bytes
+            if self._cap_rate == self.rate:
+                pcm = indata.tobytes()                   # (frame_samples, 1) int16 -> mono PCM bytes
+            else:                                        # resample this block to exactly frame_samples
+                x = np.asarray(indata, dtype=np.float64).reshape(-1)
+                y = (np.interp(np.linspace(0, x.size - 1, self.frame_samples), np.arange(x.size), x)
+                     if x.size else np.zeros(self.frame_samples))
+                pcm = np.clip(np.round(y), -32768, 32767).astype(np.int16).tobytes()
+            self.on_frame(pcm)                           # always exactly FRAME_BYTES at CALL_RATE
         except Exception as exc:                     # must not crash the audio thread ...
             if self.on_error and not self._reported:  # ... but report the first failure, don't hide it
                 self._reported = True
