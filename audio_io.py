@@ -321,6 +321,14 @@ class JitterPlayer:
                     for k in sorted(self._buf)[:len(self._buf) - 1000]:
                         self._buf.pop(k, None)
 
+    def reset(self) -> None:
+        """Re-anchor for a NEW stream (a fresh call restarts sequence numbers at 0). Without this the
+        cursor stays at the old call's last seq, so every new-call frame looks 'too late' and is dropped
+        - the audio is decoded but never played."""
+        with self._lock:
+            self._buf.clear()
+            self._next = None
+
     def _next_block(self) -> bytes:
         """The next frame to play, advancing the cursor. Silence (counted as lost) for a gap. Pure -
         no audio device - so the loss/ordering behaviour is directly testable."""

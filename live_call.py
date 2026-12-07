@@ -227,6 +227,7 @@ class CallReceiver:
         new_call = name_safe != self.sender_name or epoch < self.epoch   # epoch reset => a fresh call
         self.sender_name, self.epoch = name_safe, epoch
         if new_call:
+            self.player.reset()          # a new call restarts seq at 0; re-anchor or its audio is dropped
             self.node.log(f"LIVE call from '{name}' - rekey epoch {epoch} VERIFIED.", "ok")
 
     def _handle_audio(self, epoch: int, seq: int, frame: bytes) -> None:

@@ -226,6 +226,20 @@ class TestCallReceiver(unittest.TestCase):
         self.assertEqual(self.rx.player._next_block(), PCM)           # now the decrypted audio plays
         self.assertEqual(self.rx.bad, 0)
 
+    def test_32_second_call_resets_the_jitter_cursor(self):
+        # Sender hangs up and calls again: epoch resets to 1, seq resets to 0. The jitter cursor must
+        # re-anchor, or the 2nd call is decoded but never played (the reported restart symptom).
+        d1, a1 = cl.new_session_keys(); m1 = cl.derive_mac_key(d1, a1)
+        self.rx._on_datagram(self._rekey_dg(3, d1, a1), ("x", 1))        # first call at epoch 3
+        for seq in (200, 201, 202):
+            self.rx._on_datagram(_audio_dg(d1, a1, m1, 3, seq), ("x", 1))
+        for _ in range(3):
+            self.rx.player._next_block()                                 # advance the cursor past 202
+        d2, a2 = cl.new_session_keys(); m2 = cl.derive_mac_key(d2, a2)    # the second call
+        self.rx._on_datagram(self._rekey_dg(1, d2, a2), ("x", 1))        # epoch resets -> player.reset()
+        self.rx._on_datagram(_audio_dg(d2, a2, m2, 1, 0), ("x", 1))
+        self.assertEqual(self.rx.player._next_block(), PCM)              # the 2nd call actually plays
+
 
 class TestLatency(unittest.TestCase):
     def test_14_one_frame_under_50ms(self):
@@ -319,6 +333,22 @@ class TestCallInterceptor(unittest.TestCase):
         info = audio_io.wav_info(audio_io.load_wav_file(out))
         self.assertEqual(info["rate"], audio_io.CALL_RATE)
         self.assertAlmostEqual(info["seconds"], 5 * audio_io.FRAME_MS / 1000.0, places=2)
+
+    def test_33_second_call_replays_after_restart(self):
+        # The reported bug: after the sender hangs up and calls again, the MITM decrypts but plays
+        # nothing, because the jitter cursor stayed at the old call's seq. A new call must re-anchor it.
+        d1, a1 = cl.new_session_keys(); m1 = cl.derive_mac_key(d1, a1)
+        self.ci._on_datagram(self._rekey(3, d1, a1), ("x", 1))
+        self.ci.break_call()
+        for seq in (300, 301):
+            self.ci._on_datagram(_audio_dg(d1, a1, m1, 3, seq), ("x", 1))
+        for _ in range(2):
+            self.ci.player._next_block()                                 # advance past the first call
+        d2, a2 = cl.new_session_keys(); m2 = cl.derive_mac_key(d2, a2)    # second call: epoch resets to 1
+        self.ci._on_datagram(self._rekey(1, d2, a2), ("x", 1))
+        self.ci._on_datagram(_audio_dg(d2, a2, m2, 1, 0), ("x", 1))
+        self.assertEqual(self.ci.decoded, 3)                             # all three decrypted
+        self.assertEqual(self.ci.player._next_block(), PCM)              # and the 2nd call actually plays
 
 
 class TestCallForger(unittest.TestCase):

@@ -723,9 +723,13 @@ class CallInterceptor:
             wrapped, _sig, name = live_call.parse_rekey_body(body)
         except ValueError:
             return
+        name_safe = safe_name(name)
+        new_call = (self.epoch and epoch < self.epoch) or (self.sender_name and name_safe != self.sender_name)
         first = epoch not in self._wrapped
         self._wrapped[epoch] = wrapped
-        self.sender_name, self.epoch = safe_name(name), epoch
+        self.sender_name, self.epoch = name_safe, epoch
+        if new_call:
+            self.player.reset()           # new call restarts seq at 0; re-anchor or its audio won't play
         if self.broken:                           # already factored: unwrap this new epoch at once
             self._unwrap(epoch, wrapped)
         elif first:
