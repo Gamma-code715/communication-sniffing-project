@@ -629,5 +629,62 @@ class TestBroadcastScenarios(unittest.TestCase):
             net._BC_STALE = old_stale
 
 
+class TestReassemblerConcurrency(unittest.TestCase):
+    def test_31_partial_store_is_thread_safe(self):
+        # _partial is written from the socket loop AND inject() (the ARP-spoof sniffer) at once. Hammer
+        # _take from several threads while another sweeps _drop_stale; without the lock the sweep's
+        # iteration raises "dictionary changed size during iteration".
+        import random
+        import threading
+        import net
+        M, N = 50, 10
+        got, errs = [], []
+        glock = threading.Lock()
+
+        def handler(h, p, a):
+            with glock:
+                got.append(h["i"])
+
+        lis = net.BroadcastListener(handler=handler)
+        items = []
+        for i in range(M):
+            mid = i.to_bytes(16, "big")
+            blob = net.frame_bytes({"i": i}, [bytes([i & 0xFF]) * 400])
+            size = max(1, (len(blob) + N - 1) // N)
+            chunks = [blob[k:k + size] for k in range(0, len(blob), size)]
+            for idx, c in enumerate(chunks):
+                items.append(net.pack_chunk(mid, len(chunks), idx, c))
+        random.Random(1).shuffle(items)
+
+        done = threading.Event()
+
+        def feeder(share):
+            try:
+                for pkt in share:
+                    lis._take(pkt, ("x", 1))
+            except Exception as exc:                  # a dict-race RuntimeError would land here
+                errs.append(exc)
+
+        def sweeper():
+            while not done.is_set():
+                try:
+                    lis._drop_stale()
+                except Exception as exc:
+                    errs.append(exc)
+
+        sw = threading.Thread(target=sweeper)
+        sw.start()
+        T = 4
+        threads = [threading.Thread(target=feeder, args=(items[t::T],)) for t in range(T)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        done.set()
+        sw.join()
+        self.assertEqual(errs, [])                     # no "dictionary changed size during iteration"
+        self.assertEqual(sorted(got), list(range(M)))  # every message reassembled exactly once
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

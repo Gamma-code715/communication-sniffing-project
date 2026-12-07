@@ -113,16 +113,21 @@ def _profile_xml(ssid: str, passphrase: str) -> str:
     )
 
 
-def connect(ssid: str, passphrase: str, timeout: float = 20.0) -> bool:
+def connect(ssid: str, passphrase: str, log=None, timeout: float = 20.0) -> bool:
     """Join `ssid` with `passphrase` via a temporary WPA2PSK profile. Returns True once the Wi-Fi
     interface reports it is connected to that SSID. The user may instead type the passphrase into
-    Windows by hand - this is the optional automated path."""
+    Windows by hand - this is the optional automated path. `log(msg, level)` surfaces what netsh
+    reported and why a join failed, instead of swallowing it."""
+    log = log or (lambda m, level="info": None)
     xml = _profile_xml(ssid, passphrase)
     tmp = Path(tempfile.gettempdir()) / f"cs401_{abs(hash(ssid)) % 10**8}.xml"
     try:
         tmp.write_text(xml, encoding="utf-8")
-        _run([_NETSH, "wlan", "add", "profile", f"filename={tmp}", "user=current"])
-        _run([_NETSH, "wlan", "connect", f"name={ssid}", f"ssid={ssid}"])
+        for step, args in (("add profile", ["wlan", "add", "profile", f"filename={tmp}", "user=current"]),
+                           ("connect", ["wlan", "connect", f"name={ssid}", f"ssid={ssid}"])):
+            out = _run([_NETSH, *args]).strip()
+            if out:
+                log(f"netsh {step}: {out.splitlines()[-1]}", "info")   # netsh prints its result/error here
     finally:
         try:
             tmp.unlink()
@@ -134,4 +139,6 @@ def connect(ssid: str, passphrase: str, timeout: float = 20.0) -> bool:
         if info.get("State", "").lower() == "connected" and info.get("SSID", "") == ssid:
             return True
         time.sleep(1.0)
+    log(f"Did not connect to '{ssid}' within {timeout:.0f}s - check the password, that the network "
+        "is in range, and that it is WPA2-Personal.", "warn")
     return False

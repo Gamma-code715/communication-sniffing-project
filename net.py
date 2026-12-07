@@ -270,6 +270,7 @@ class BroadcastListener:
         self._sock = None
         self._running = False
         self._partial: dict[bytes, dict] = {}
+        self._partial_lock = threading.Lock()   # _partial is written from the socket loop AND inject()
         self._since_sweep = 0            # packets seen since the last stale sweep
 
     def start(self) -> None:
@@ -335,25 +336,30 @@ class BroadcastListener:
             return
         if self.on_chunk and self.on_chunk(mid, n, index, payload, src):
             return                                       # consumer handled it (e.g. jamming)
-        slot = self._partial.setdefault(mid, {"n": n, "chunks": {}, "t": time.time()})
-        if index not in slot["chunks"]:
-            slot["t"] = time.time()      # refresh on real progress so a slow sender isn't reaped;
-        slot["chunks"][index] = payload  # a repeated index (duplicate/jam) must not pin the slot open
-        if self.on_progress and (len(slot["chunks"]) % 32 == 0 or len(slot["chunks"]) == n):
+        with self._partial_lock:         # _partial is shared with inject() running on another thread
+            slot = self._partial.setdefault(mid, {"n": n, "chunks": {}, "t": time.time()})
+            if index not in slot["chunks"]:
+                slot["t"] = time.time()      # refresh on real progress so a slow sender isn't reaped;
+            slot["chunks"][index] = payload  # a repeated index (duplicate/jam) must not pin the slot open
+            got = len(slot["chunks"])
+            blob = b"".join(slot["chunks"][i] for i in range(n)) if got == n else None
+            if blob is not None:
+                self._partial.pop(mid, None)
+        if self.on_progress and (got % 32 == 0 or got == n):
             try:
-                self.on_progress(mid, len(slot["chunks"]), n)   # UI only
+                self.on_progress(mid, got, n)   # UI only
             except Exception:
                 pass
-        if len(slot["chunks"]) == n:
-            self._partial.pop(mid, None)
-            blob = b"".join(slot["chunks"][i] for i in range(n))
+        if blob is not None:                 # reassembled: parse + deliver OUTSIDE the lock
             header, parts = parse_frame_bytes(blob)
             self.handler(header, parts, src)
 
     def _drop_stale(self) -> None:
         now = time.time()
-        for mid in [m for m, s in self._partial.items() if now - s["t"] > _BC_STALE]:
-            self._partial.pop(mid, None)
+        with self._partial_lock:         # iterate + pop under the lock; inject() mutates _partial too
+            stale = [m for m, s in self._partial.items() if now - s["t"] > _BC_STALE]
+            for mid in stale:
+                self._partial.pop(mid, None)
 
 
 # ---------------------------------------------------------------------------

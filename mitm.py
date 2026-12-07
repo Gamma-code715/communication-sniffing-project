@@ -575,7 +575,7 @@ class MitmApp(TkApp):
                                    f"recovered password?\n\nThis changes your Wi-Fi connection."):
             return
         self.set_status(f"Connecting to {ssid} ...")
-        self.background(wifi_access.connect, ssid, pw, done=self._wifi_connect_done,
+        self.background(wifi_access.connect, ssid, pw, self.log, done=self._wifi_connect_done,
                         busy=[self.wifi_connect_btn])
 
     def _wifi_connect_done(self, ok):
