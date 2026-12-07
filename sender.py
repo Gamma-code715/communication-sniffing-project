@@ -162,10 +162,16 @@ class SenderApp(TkApp):
         except Exception as exc:
             self.start_failed(exc, DATA_ROOT)
             return
+        try:
+            self.node.server.start()      # listen on TCP 5001 so a peer / the MITM can fetch our key
+        except OSError as exc:
+            self.log(f"Key-exchange server could not bind TCP {net.DEFAULT_PEER_PORT} ({exc}); sending "
+                     f"still works, but others cannot fetch this sender's key.", "warn")
         self.root.title(f"[TX] Sender — {self.node.name}")
         self.set_status(f"{self.node.name} is ready")
         self.fp_label.config(text=f"Your key fingerprint: {self.node.fingerprint}  (RSA-256)")
-        self.log(f"Sender '{self.node.name}' ready. Broadcast channel UDP {net.BROADCAST_PORT}.", "ok")
+        self.log(f"Sender '{self.node.name}' ready. Key exchange TCP {self.node.port}, voice UDP "
+                 f"{net.BROADCAST_PORT}.", "ok")
         for w in (self.name_entry, self.start_btn):
             w.config(state=tk.DISABLED)
         self._set_node_widgets(True)
