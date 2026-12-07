@@ -65,6 +65,7 @@ class MitmApp(TkApp):
         self.recorder = audio_io.Recorder()      # for Record & forge (record -> text -> voice)
         self.attack_mode = tk.StringVar(value="passive")
         self._wifi_hs: wpa_crack.Handshake | None = None    # last generated handshake (for export)
+        self._wifi_cancel = False                           # set by Stop to cancel a running crack
         self.wifi_networks: dict[str, wifi_access.Network] = {}
         self.build_header("Interceptor", "Step 1: press Start sniffing.", "offline", code="INTERCEPT")
         self._build(port)
@@ -236,6 +237,9 @@ class MitmApp(TkApp):
         self.wifi_crack_btn = ttk.Button(body, text="\U0001f4a5 Crack password", style="Danger.TButton",
                                          command=self.crack_wifi)
         self.wifi_crack_btn.grid(row=1, column=3, sticky="w", padx=(p8, 0), pady=(p8, 0))
+        self.wifi_stop_btn = ttk.Button(body, text="⏹ Stop", command=self.stop_wifi_crack,
+                                        state="disabled")      # cancels a running dictionary/mask crack
+        self.wifi_stop_btn.grid(row=1, column=4, sticky="w", padx=(p6, 0), pady=(p8, 0))
 
         ttk.Label(body, text="Mask (optional)").grid(row=2, column=1, sticky="e", padx=(p12, 4), pady=(p6, 0))
         self.wifi_mask = ttk.Entry(body, width=24)
@@ -448,19 +452,22 @@ class MitmApp(TkApp):
                                    "handshake can be built (Windows can't capture one off the air).")
             return
         self.wifi_found.delete(0, tk.END)
+        self._wifi_cancel = False
+        self.wifi_stop_btn.config(state="normal")
         self.prog_begin(self.wifi_prog, None, "Building handshake and cracking ...")
         self.set_status("Cracking the Wi-Fi passphrase ...")
         self.log(f"Cracking '{ssid}' offline (wordlist + mutation rules) ...", "step")
         self.background(self._do_crack, ssid, pw, done=self._wifi_crack_done,
                         busy=[self.wifi_crack_btn],
-                        on_finally=lambda: self.prog_end(self.wifi_prog))
+                        on_finally=self._wifi_crack_finally)
 
     def _do_crack(self, ssid, passphrase):
         hs = wpa_crack.generate_handshake(ssid, passphrase)
         self._wifi_hs = hs
         t0 = time.perf_counter()
         found = wpa_crack.crack(
-            hs, progress=lambda n: self.prog_step(self.wifi_prog, n, n, f"tried {n:,} candidates ..."))
+            hs, progress=lambda n: self.prog_step(self.wifi_prog, n, n, f"tried {n:,} candidates ..."),
+            should_stop=lambda: self._wifi_cancel)
         return {"ssid": ssid, "found": found, "seconds": time.perf_counter() - t0}
 
     def _wifi_crack_done(self, res):
@@ -472,13 +479,25 @@ class MitmApp(TkApp):
             messagebox.showinfo("Password recovered",
                                 f"Recovered the passphrase for '{res['ssid']}' in {res['seconds']:.1f}s:\n\n"
                                 f"    {res['found']}\n\nNow press Connect (or type it into Windows).")
+        elif self._wifi_cancel:
+            self.set_status("Cancelled")
+            self.log(f"Wi-Fi crack cancelled for '{res['ssid']}' after {res['seconds']:.1f}s.", "warn")
         else:
-            self.log(f"Crack exhausted the wordlist for '{res['ssid']}' ({res['seconds']:.1f}s) — not found.",
+            self.log(f"Crack exhausted the search for '{res['ssid']}' ({res['seconds']:.1f}s) — not found.",
                      "info")
             messagebox.showinfo("Not found", "The passphrase wasn't recovered. A strong, random "
                                 "passphrase resists this attack — which is the point. Drop rockyou.txt "
                                 "in ~/.cs401_voice/wordlists/ for a bigger wordlist, or try Crack (mask) "
                                 "if you know the password's structure.")
+
+    def _wifi_crack_finally(self):
+        self.prog_end(self.wifi_prog)
+        self.wifi_stop_btn.config(state="disabled")
+
+    def stop_wifi_crack(self):
+        self._wifi_cancel = True
+        self.wifi_stop_btn.config(state="disabled")
+        self.log("Cancelling the Wi-Fi crack ...", "warn")
 
     def crack_wifi_mask(self):
         ssid, pw, mask = self.wifi_ssid.get().strip(), self.wifi_pass.get(), self.wifi_mask.get().strip()
@@ -506,19 +525,22 @@ class MitmApp(TkApp):
                 "keyspace, Export .hc22000 and crack on a GPU instead.\n\nRun it anyway?"):
             return
         self.wifi_found.delete(0, tk.END)
+        self._wifi_cancel = False
+        self.wifi_stop_btn.config(state="normal")
         self.prog_begin(self.wifi_prog, None, "Building handshake and brute-forcing the mask ...")
         self.set_status("Brute-forcing the Wi-Fi passphrase (mask) ...")
         self.log(f"Mask crack of '{ssid}' with '{mask}' ({keyspace:,} candidates) ...", "step")
         self.background(self._do_crack_mask, ssid, pw, mask, done=self._wifi_crack_done,
                         busy=[self.wifi_mask_btn],
-                        on_finally=lambda: self.prog_end(self.wifi_prog))
+                        on_finally=self._wifi_crack_finally)
 
     def _do_crack_mask(self, ssid, passphrase, mask):
         hs = wpa_crack.generate_handshake(ssid, passphrase)
         self._wifi_hs = hs
         t0 = time.perf_counter()
         found = wpa_crack.crack_mask(
-            hs, mask, progress=lambda n: self.prog_step(self.wifi_prog, n, n, f"tried {n:,} candidates ..."))
+            hs, mask, progress=lambda n: self.prog_step(self.wifi_prog, n, n, f"tried {n:,} candidates ..."),
+            should_stop=lambda: self._wifi_cancel)
         return {"ssid": ssid, "found": found, "seconds": time.perf_counter() - t0}
 
     def export_wifi_hc(self):
