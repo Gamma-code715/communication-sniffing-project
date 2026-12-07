@@ -135,6 +135,11 @@ class MitmChannel:
             self._arp.stop()
             self._arp = None
 
+    @property
+    def arp_running(self) -> bool:
+        """True while ARP-spoof is active - required to actually drop the real sender's frames."""
+        return self._arp is not None
+
     def arp_sweep(self) -> list:
         """Live-host ARP sweep so the user can pick the sender/receiver to spoof. Returns
         [(ip, mac)], or [] if scapy/npcap/admin is missing (logged with a hint)."""
@@ -299,7 +304,14 @@ class MitmChannel:
         and for the sender (to factor for impersonation)."""
         if not ip:
             raise RuntimeError("no IP to fetch a public key from")
-        resp, parts = net.request(ip, net.DEFAULT_PEER_PORT, {"type": "pubkey_request"}, timeout=15)
+        try:
+            resp, parts = net.request(ip, net.DEFAULT_PEER_PORT, {"type": "pubkey_request"}, timeout=15)
+        except OSError as exc:        # refused/unreachable: name the fix, not a raw WinError 10061
+            raise RuntimeError(
+                f"Could not reach a CS401 key-exchange server at {ip}:{net.DEFAULT_PEER_PORT} ({exc}). "
+                f"Check that IP is the sender's/receiver's real address, that their app is running, and "
+                f"that TCP {net.DEFAULT_PEER_PORT} is open there (run ALLOW_FIREWALL.bat on that laptop)."
+            ) from exc
         if not parts:
             raise RuntimeError(f"could not fetch the public key from {ip} ({resp.get('type')})")
         return RSA.import_key(parts[0])
@@ -575,6 +587,10 @@ class MitmChannel:
                                   log=self.log)
         self._forger.start()
         self.call_block = True                # drop the real sender's call frames (ARP in-path jam)
+        if self._arp is None:                 # without ARP in-path there is nothing to drop
+            self.log("WARNING: ARP-spoof is NOT running, so the real sender is NOT silenced - the "
+                     "receiver will hear BOTH the real call and the forgery. Start ARP-spoof (on "
+                     "separate devices) to drop the sender's frames.", "warn")
         self._forge_stop = threading.Event()
         self._forge_worker = threading.Thread(target=self._revoice_loop, daemon=True)
         self._forge_worker.start()
