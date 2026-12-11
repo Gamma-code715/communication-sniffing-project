@@ -350,6 +350,19 @@ class TestCallInterceptor(unittest.TestCase):
         self.assertEqual(self.ci.decoded, 3)                             # all three decrypted
         self.assertEqual(self.ci.player._next_block(), PCM)              # and the 2nd call actually plays
 
+    def test_34_listening_banks_the_voice_and_saves_a_copy(self):
+        # Just LISTENING to the call builds the sender's voice profile and writes a saved copy, so the
+        # forge can clone the voice later even after the sender falls silent.
+        des, aes = cl.new_session_keys(); mac = cl.derive_mac_key(des, aes)
+        self.ci._on_datagram(self._rekey(1, des, aes), ("x", 1))
+        self.ci.break_call()
+        self.assertEqual(self.chan.reference_seconds("Alice"), 0.0)      # nothing banked yet
+        for seq in range(70):                                           # > 2 s of audio -> at least one flush
+            self.ci._on_datagram(_audio_dg(des, aes, mac, 1, seq), ("x", 1))
+        self.assertGreater(self.chan.reference_seconds("Alice"), 1.5)    # voice profile built from listening
+        self.assertIsNotNone(self.chan.reference_for("Alice"))
+        self.assertTrue((self.chan.dir / "voice_Alice.wav").exists())    # a saved copy on disk
+
 
 class TestCallForger(unittest.TestCase):
     """Active attack (B2): the MITM streams a forged call signed with the sender's factored key, and a
@@ -447,6 +460,27 @@ class TestRevoiceDriver(unittest.TestCase):
             voice_mimic.freevc_available, voice_mimic.convert, stt.transcribe = ofa, oconv, ostt
         self.assertEqual(len(clips), 1)                   # converted + streamed, no STT
         self.assertIn("ref", got)                         # used the voice profile as the target voice
+
+    def test_35_speak_as_sender_clones_typed_text_into_the_call(self):
+        # The MITM speaks a typed sentence in the sender's CAPTURED voice, streamed into the forged
+        # call - so it can put words in the sender's mouth even while the real sender is silent.
+        import voice_mimic
+        tmp = tempfile.mkdtemp()
+        chan = mc.MitmChannel(port=0, data_root=tmp, log=QUIET, broadcast_addr="127.0.0.1",
+                              receiver_ip="127.0.0.1", call_autoplay=False)
+        self.assertRaises(RuntimeError, chan.speak_as_sender, "hello")   # not forging -> refuses
+        clips = []
+        chan._forger = type("FF", (), {"sender_name": "Alice",
+                                       "stream_clip": lambda _s, w: clips.append(w)})()
+        self.assertRaises(RuntimeError, chan.speak_as_sender, "hello")   # forging but no banked voice
+        chan.add_voice_reference("Alice", audio_io.make_tone(seconds=1.0, rate=16000))   # banked voice
+        om = voice_mimic.mimic
+        voice_mimic.mimic = lambda text, reference_wav=None, **k: audio_io.make_tone(seconds=0.1, rate=16000)
+        try:
+            chan.speak_as_sender("say this even while they are silent")
+        finally:
+            voice_mimic.mimic = om
+        self.assertEqual(len(clips), 1)                   # typed text -> cloned in the voice -> streamed
 
 
 class TestDeviceSelection(unittest.TestCase):

@@ -303,11 +303,22 @@ class MitmApp(TkApp):
         self.stop_forge_btn = ttk.Button(cf2, text="Stop forging", command=self.stop_forging,
                                          state="disabled")
         self.stop_forge_btn.pack(side="left", padx=(px(self.root, 6), 0))
+        cf3 = ttk.Frame(body)                    # speak typed text in the sender's captured voice
+        cf3.pack(fill="x", pady=(px(self.root, 6), 0))
+        ttk.Label(cf3, text="Say as sender:").pack(side="left")
+        self.speak_text = ttk.Entry(cf3, width=38)
+        self.speak_text.pack(side="left", padx=(px(self.root, 6), 0))
+        self.speak_btn = ttk.Button(cf3, text="\U0001f5e3 Speak in sender's voice",
+                                    style="Danger.TButton", command=self.speak_live, state="disabled")
+        self.speak_btn.pack(side="left", padx=(px(self.root, 6), 0))
         ttk.Label(body, style="Helper.TLabel", wraplength=px(self.root, 760), justify="left", text=(
             "Active attack (ACTIVE mode): after listening, also factor the SENDER's key to jam the real "
             "sender and stream their OWN words back in a clone of their voice - a DELAYED re-voicing "
             "(decrypt -> transcribe -> clone -> stream, a few seconds behind), which the receiver "
-            "accepts as VERIFIED. Needs ARP-spoof running to silence the real sender.")
+            "accepts as VERIFIED. Needs ARP-spoof running to silence the real sender.\n"
+            "Listening also BANKS the sender's voice (a saved copy in the MITM folder), so 'Say as "
+            "sender' can clone a typed sentence in their voice and inject it into the call even while "
+            "the real sender is silent.")
             ).pack(anchor="w", pady=(px(self.root, 6), 0))
 
     def call_listen_static(self):
@@ -393,14 +404,32 @@ class MitmApp(TkApp):
 
     def _forge_started(self, name):
         self.stop_forge_btn.config(state="normal")
+        self.speak_btn.config(state="normal")
         messagebox.showinfo("Forging live call", f"Now forging the live call as '{name}' - re-voicing "
-                            f"their words in a clone while the real sender is jammed. Press 'Stop "
-                            f"forging' to end.")
+                            f"their words in a clone while the real sender is jammed. Type a sentence "
+                            f"in 'Say as sender' to make them say it even while they are silent. Press "
+                            f"'Stop forging' to end.")
+
+    def speak_live(self):
+        if not self.chan or not self.chan.forging():
+            messagebox.showinfo("Forge first", "Start 'Forge live call' first, then type what the sender "
+                                "should say in their captured voice.")
+            return
+        text = self.speak_text.get().strip()
+        if not text:
+            messagebox.showinfo("Say what?", "Type a sentence for the sender to say.")
+            return
+        self._mitm_begin_work("Cloning the sentence in the sender's captured voice ...")
+        self.background(self.chan.speak_as_sender, text, 0, busy=[self.speak_btn],
+                        on_finally=self._mitm_end_work,
+                        done=lambda *_: (self.speak_text.delete(0, "end"),
+                                         self.log("Streamed the forged sentence into the live call.", "bad")))
 
     def stop_forging(self):
         if self.chan:
             self.chan.stop_forge_live()
         self.stop_forge_btn.config(state="disabled")
+        self.speak_btn.config(state="disabled")
 
     def _call_status_tick(self):
         if not self.chan:

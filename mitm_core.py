@@ -48,6 +48,10 @@ from peer_core import safe_name
 # up to this many seconds, keeping the most recent.
 REF_MAX_SECONDS = 30.0
 
+# How much decrypted call audio to gather before folding it into the voice profile. Flushing in
+# ~2 s batches (not per 30 ms frame) keeps the per-frame audio path cheap.
+VOICE_FLUSH_SECONDS = 2.0
+
 
 @dataclass
 class Intercept:
@@ -361,11 +365,28 @@ class MitmChannel:
 
     def reference_for(self, sender: str) -> bytes | None:
         """The sender's accumulated voice as one WAV (None if nothing captured yet). A single clip is
-        returned as-is; several are concatenated so XTTS clones from a longer, cleaner reference."""
-        clips = self._voice_refs.get(safe_name(sender))
+        returned as-is; several are concatenated so XTTS clones from a longer, cleaner reference. Falls
+        back to the saved voice profile on disk, so a forge can clone even before this run captured any
+        live audio (or after the sender fell silent)."""
+        name = safe_name(sender)
+        clips = self._voice_refs.get(name)
         if not clips:
+            saved = self.dir / f"voice_{name}.wav"
+            if saved.exists():
+                try:
+                    return saved.read_bytes()
+                except Exception:
+                    return None
             return None
         return clips[0] if len(clips) == 1 else audio_io.concat_wavs(clips)
+
+    def save_voice_profile(self, sender: str, pcm: bytes) -> Path:
+        """Persist the captured decrypted call audio for a sender to a WAV in the MITM folder, so there
+        is a saved copy of the intercepted voice that the forge can reuse (reference_for falls back to it,
+        so the clone works even across a restart or after the sender stops talking)."""
+        path = self.dir / f"voice_{safe_name(sender)}.wav"
+        path.write_bytes(audio_io.pcm_to_wav(pcm, audio_io.CALL_RATE))
+        return path
 
     def _send_full_as_sender(self, icpt: "Intercept", audio: bytes, impersonate: bool = True) -> bool:
         """Seal `audio` as a full-mode message that CLAIMS to be from icpt's sender: wrapped with
@@ -607,18 +628,33 @@ class MitmChannel:
             self._forger = None
         self.log("Stopped forging the live call; the real sender is no longer jammed.", "info")
 
+    def speak_as_sender(self, text: str, voice_index: int = 0) -> None:
+        """Put words in the sender's mouth: clone a typed sentence in the sender's CAPTURED voice and
+        stream it into the forged live call - so the MITM can speak as the sender even while the real
+        sender is silent. Needs an active live-call forge and some banked voice (listen to the call
+        first, or a saved profile from a previous run)."""
+        fg = self._forger
+        if fg is None:
+            raise RuntimeError("start the live-call forge first (Forge live call), then speak as the sender")
+        text = (text or "").strip()
+        if not text:
+            raise RuntimeError("type something for the sender to say")
+        ref = self.reference_for(fg.sender_name)
+        if not ref:
+            raise RuntimeError("no captured voice yet - 'Factor receiver RSA & listen' to the call first "
+                               "so the MITM banks the sender's voice to clone")
+        engine = "Coqui XTTS v2 clone" if voice_mimic.xtts_available() else "pyttsx3 simulation"
+        self.log(f"Speaking as '{fg.sender_name}' in their captured voice ({engine}, "
+                 f"{self.reference_seconds(fg.sender_name):.1f}s reference): '{text[:48]}'", "bad")
+        fg.stream_clip(voice_mimic.mimic(text, reference_wav=ref, voice_index=voice_index, log=self.log))
+
     def _revoice_loop(self) -> None:
         seg_bytes = int(4.0 * audio_io.CALL_RATE) * 2      # re-voice in ~4 s segments (16 kHz int16)
         buf = b""
         while self._forge_stop is not None and not self._forge_stop.is_set():
             new = self.call.drain_pcm()                    # decrypted real audio since last read
             if new:
-                buf += new
-                try:                                       # learn the clone FROM the live call (3.6)
-                    self.add_voice_reference(self._forger.sender_name,
-                                             audio_io.pcm_to_wav(new, audio_io.CALL_RATE))
-                except Exception:
-                    pass
+                buf += new                                 # the voice profile is banked by the interceptor
             if len(buf) >= seg_bytes:
                 seg, buf = buf[:seg_bytes], buf[seg_bytes:]
                 self._revoice_segment(seg)
@@ -678,6 +714,7 @@ class CallInterceptor:
         self._pcm: list[bytes] = []               # decrypted audio in arrival order, for saving
         self._cipher = bytearray()                # a capped sample of RAW frame ciphertext (for proof)
         self._drained = 0                         # how many _pcm frames the re-voice driver has read
+        self._voice_buf = b""                     # decrypted audio awaiting a flush into the voice profile
         self.sender_name = ""
         self.sender_src = ""                      # the sender's IP, seen on the call frames (for B2)
         self.epoch = 0
@@ -730,6 +767,7 @@ class CallInterceptor:
         self.sender_name, self.epoch = name_safe, epoch
         if new_call:
             self.player.reset()           # new call restarts seq at 0; re-anchor or its audio won't play
+            self._voice_buf = b""         # don't fold a previous call's tail into the new voice batch
         if self.broken:                           # already factored: unwrap this new epoch at once
             self._unwrap(epoch, wrapped)
         elif first:
@@ -749,7 +787,24 @@ class CallInterceptor:
             return
         self.decoded += 1
         self._pcm.append(pcm)
+        self._harvest_voice(pcm)             # bank the sender's voice while we listen, for the forge
         self.player.push(seq, pcm)
+
+    def _harvest_voice(self, pcm: bytes) -> None:
+        """Fold freshly decrypted call audio into the sender's rolling voice profile, and keep a saved
+        copy of the intercepted voice on disk. Done here (not only while forging) so the MITM banks the
+        sender's voice just by LISTENING - then the forge can speak in that voice even when the real
+        sender has gone silent. Flushed in ~2 s batches to keep the 30 ms frame path cheap."""
+        self._voice_buf += pcm
+        if len(self._voice_buf) < int(VOICE_FLUSH_SECONDS * audio_io.CALL_RATE) * 2:
+            return
+        batch, self._voice_buf = self._voice_buf, b""
+        try:
+            self.chan.add_voice_reference(self.sender_name, audio_io.pcm_to_wav(batch, audio_io.CALL_RATE))
+            if not self.chan.forging():      # a forge drains _pcm; keep the full copy saved while listening
+                self.chan.save_voice_profile(self.sender_name, b"".join(self._pcm))
+        except Exception:
+            pass
 
     def _unwrap(self, epoch: int, wrapped: bytes) -> None:
         try:
