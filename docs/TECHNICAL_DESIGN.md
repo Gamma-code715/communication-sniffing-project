@@ -4,8 +4,8 @@
 This document explains how the system is built, keyed to the actual source. File
 references are written as `file.py:line`.
 
-> Academic use only. The weak modes (256-bit RSA, single DES, the autokey cipher,
-> and voice cloning) exist to be attacked for the cryptanalysis part of the report.
+> Academic use only. The weak primitives (256-bit RSA, single DES, the academic
+> signature, and voice cloning) exist to be attacked for the cryptanalysis part of the report.
 
 ---
 
@@ -69,14 +69,14 @@ broadcast and rate-limit client-to-client floods**:
 1. **Unicast fallback** (`broadcast_frame`'s `unicast=` list, `net.py:156-193`;
    `peer_core.py:211, 235`). Broadcast alone never crosses these APs, so every chunk is
    **also** sent directly to the receiver's pinned IP (twice, as cheap loss protection).
-   Full mode delivers wherever the TCP key-exchange reached; autokey uses the typed/pinned
-   IP. The broadcast copy is still sent, so the MITM keeps sniffing.
+   It delivers wherever the TCP key-exchange reached. The broadcast copy is still sent, so the
+   MITM keeps sniffing.
 2. **8 kHz downsampling** (`audio_io.downsample_wav`, `audio_io.py:51-77`, applied once at
    the sender's single audio choke point `sender.py:249-251`). A 60 s message as raw
    44.1 kHz PCM is ~5.3 MB / ~3,780 datagrams — too many for these APs, which drop enough
    that reassembly never completes. Downsampling voice to telephone-grade 8 kHz cuts it
-   **~5.5×** (~0.96 MB / ~690 datagrams). The standard 44-byte WAV header is preserved, so
-   the autokey attack (section 5) still applies, now at the 8 kHz rate.
+   **~5.5×** (~0.96 MB / ~690 datagrams). The standard 44-byte WAV header is preserved (it is
+   encrypted on the wire like the rest of the clip).
 3. **Per-burst pacing** (`net.py:187-195`, `BC_BURST = 64`). A sub-millisecond per-chunk
    `sleep` rounds **up** to the OS timer tick (~15 ms on Windows), which alone stretched a
    long send to ~60 s and tripped the receiver's 20 s reassembly timeout. Pacing is now
@@ -109,13 +109,10 @@ ARP spoofing (section 2b) instead.
 
 Sending lives in `peer_core.py`:
 
-- **Full mode** (`broadcast_voice_full`, `peer_core.py:196-212`) — needs the
-  receiver's pinned public key. Builds `meta = {from, to, msg_id, timestamp}`, calls
-  `cl.seal()`, then broadcasts header `{type:"voice", mode:"full", ...meta, digest}`
-  with parts `[enc_keys, ciphertext, signature]`.
-- **Autokey mode** (`broadcast_voice_autokey`, `peer_core.py:214-228`) — encrypts the
-  WAV with a shared typed keyword, broadcasts `{type:"voice_autokey"}` + `[ciphertext]`.
-  No keys, no signature.
+- **Sending** (`peer_core.py`) — needs the receiver's pinned public key. Builds
+  `meta = {from, to, msg_id, timestamp}`, calls `cl.seal()`, then broadcasts header
+  `{type:"voice", mode:"full", ...meta, digest}` with parts `[enc_keys, ciphertext, signature]`.
+  Full mode is the only mode; the old autokey `voice_autokey` path was removed.
 
 The receiver is **passive**: it listens on TCP (key exchange) and the UDP channel,
 and `_on_broadcast` dispatches by type (`peer_core.py:250-256`). Nothing is
@@ -128,8 +125,8 @@ broadcast that everyone hears.
 
 Because the channel is UDP broadcast, the MITM just runs its own `BroadcastListener`
 on port 7000 and receives every datagram like any device on the hotspot
-(`mitm_core.py:83-94`). `_on_frame` records every `voice` / `voice_autokey` frame as
-an `Intercept` (`mitm_core.py:201-204`).
+(`mitm_core.py`). `_on_frame` records every `voice` frame as
+an `Intercept`.
 
 Two network capabilities beyond passive sniffing:
 
@@ -138,9 +135,9 @@ Two network capabilities beyond passive sniffing:
   `{type:"pubkey_request"}`. Any host that answers `pubkey` is a receiver; results are
   deduped by key fingerprint. So the MITM learns the receiver's IP with no prior knowledge.
 - **Appearing to be the sender** — forged frames carry a header field `src_ip` set to
-  the sender's IP (`inject_autokey:256-257`, `forge_full:300`). The receiver displays
-  that claimed IP (`peer_core.py:269, 314`), so the forgery *looks* like it came from
-  the sender's machine.
+  the sender's IP (set by the forge/tamper helpers). The receiver displays that claimed IP,
+  so the forgery *looks* like it came from the sender's machine — but trust is gated by the
+  signature, not the IP (section 9).
 
 ---
 
@@ -203,6 +200,38 @@ the default; ARP-spoofing is the fallback for broadcast-dropping networks.
 
 ---
 
+## 2c. The live call and how the MITM listens — `live_call.py`, `CallInterceptor` (`mitm_core.py`)
+
+Full mode also carries a **real-time call**, not just store-and-forward messages. `live_call.py`
+streams short audio frames and periodically re-keys the session, SRTP-style:
+
+- **Audio frames** — each ~30 ms PCM frame is encrypted with **DES+AES in CTR mode** keyed by the
+  current epoch's session keys, carries a **per-frame HMAC** and an `(epoch, seq)` pair, and is sent
+  as a `CS4L`-magic datagram on the **same UDP 7000** channel as messages (demuxed by magic in
+  `BroadcastListener.on_datagram`). The receiver runs a small **jitter buffer** that plays in
+  sequence and treats a gap as silence (loss-tolerant, since CTR frames decrypt independently).
+- **Rekeys** — every few seconds the sender picks fresh DES+AES session keys, **RSA-wraps** them to
+  the receiver and **signs** them with its own key, tagged with a rolling `epoch` (`seal_rekey` /
+  `open_rekey`). The receiver verifies each rekey against the **pinned** sender key before using it,
+  so the call has the same authenticity guarantee as a full-mode message.
+
+The MITM's `CallInterceptor` rides the existing sniff/ARP channel. It captures the rekeys and, once
+the user runs **Factor receiver RSA & listen** (`break_call`), factors the receiver's 256-bit
+modulus (same `factoring.factor_semiprime` as §6b), unwraps **each epoch's** session keys and
+**decrypts the call live** into the jitter player. Reading needs **only** the receiver's key — an
+eavesdropper does not verify the sender's signature — so this is the live analogue of §6b. A late
+joiner simply misses audio before its first captured rekey; a new call (epoch resets) re-anchors the
+jitter cursor so the second call still plays.
+
+**Banking the sender's voice while listening.** Every decrypted second is folded into a rolling
+per-sender voice profile (`add_voice_reference`, capped at ~30 s, flushed in ~2 s batches by
+`CallInterceptor._harvest_voice`) **and** written to `voice_<sender>.wav` in the MITM folder
+(`save_voice_profile`). So the MITM builds a clone reference **just by listening**, and
+`reference_for` falls back to that saved file — meaning the clone works even after the sender stops
+talking or the app restarts, not only during an active forge.
+
+---
+
 ## 3. How encryption is done (full mode) — `cl.seal`, `crypto_layers.py:211-246`
 
 Three sequential layers plus a signature:
@@ -237,24 +266,13 @@ into a status (sections 8 and 9).
 
 ---
 
-## 5. How the MITM cracks the autokey — `autokey.break_autokey`, `autokey.py:83-99`
+## 5. (removed) Autokey cryptanalysis
 
-A **known-plaintext attack** on the WAV header. The autokey keystream is the keyword
-followed by the plaintext itself: `C[i] = (P[i] + K[i]) mod 256`.
-
-- Every recording starts with a standard **44-byte PCM WAV header**, fully predictable
-  from the ciphertext length + a guessed sample rate (`wav_header`, `74-80`). So the
-  first 44 plaintext bytes are known.
-- For a guessed keyword length `m`, the keyword is simply `cipher[i] - header[i] mod 256`
-  for `i < m` (`line 94`).
-- **Verify** by decrypting the first 44 bytes and checking they reproduce the *whole*
-  header (`97`). Because the keystream becomes the plaintext after position `m`, bytes
-  past the keyword are chained through recovered plaintext, so a wrong length cannot
-  pass. (`MAX_KEYLEN = 32`, kept under 44 so there is always header left to check against.)
-
-Try every common rate × length 1..32; the first match wins, then `autokey_decrypt`
-unrolls the whole recording (`98`). The MITM now has the keyword **and a clean sample
-of the sender's real voice**.
+v2 originally shipped a weak **autokey** stream cipher and a known-plaintext attack on the WAV
+header as a second cryptanalysis target. Both the mode and the attack were **removed**: the
+known-plaintext trick needs a per-message 44-byte header and cannot survive live streaming, and the
+256-bit RSA already gives a clean, modern break. The **only** cryptanalysis break in v2 is factoring
+the 256-bit RSA — section 6b for stored messages, section 2c for the live call.
 
 ---
 
@@ -274,9 +292,8 @@ of the sender's real voice**.
 
 The honest summary: the **256-bit RSA is the one deliberately weak link**, but the
 DES+AES payload itself is not brute-forceable, and *passively* the sniffer never gets the
-keys. Autokey leaks because its keystream touches known plaintext; full mode's keys never
-travel in a crackable form. The way in is not the ciphers — it is **factoring the small
-RSA modulus**, done next.
+keys — they never travel in a crackable form. The way in is not the ciphers — it is
+**factoring the small RSA modulus**, done next.
 
 ---
 
@@ -350,19 +367,21 @@ Once `recovered_audio` is set, the MITM can also **re-send** that content (secti
 
 ---
 
-## 7. How the voice forge is done — `voice_mimic.py` + `forge_ai_voice` (`mitm_core.py:264-283`)
+## 7. How the voice forge is done — `voice_mimic.py` + `forge_ai_voice` (`mitm_core.py`)
 
-- **Precondition** — the MITM must have cryptanalysed an autokey message first, giving
-  it `recovered_keyword` + `recovered_audio` (a real voice sample) (`267-268`).
-- `mimic()` (`voice_mimic.py:186-203`): with a reference sample and XTTS available,
+- **Precondition** — the MITM must have broken a message first (**Factor RSA-256 & decrypt**),
+  giving it `recovered_audio` (a real voice sample); the rolling per-sender voice profile
+  (sections 2c and 7d) is used as the reference when one has been accumulated.
+- `mimic()` (`voice_mimic.py`): with a reference sample and XTTS available,
   `_clone_xtts` (`109-120`) runs **Coqui XTTS v2 zero-shot cloning** — it speaks the
   typed text in the sender's voice, using the recovered sample as the speaker
   reference. `_normalise_tts_text` (`99-106`) pads sentence punctuation so XTTS does not
   clip the ending. If XTTS is absent or fails, it falls back to **pyttsx3 + a pitch
   shift** toward the sender's estimated pitch (`174-183`).
-- The forged WAV is broadcast as the sender via `inject_autokey`, with the recovered
-  keyword and the `src_ip` spoof (`281-282`). Autokey has no signature, so the receiver
-  cannot tell.
+- The forged WAV is re-sealed with the receiver's real public key and broadcast as the sender
+  via `_send_full_as_sender` (section 7b), with the `src_ip` spoof. Signed with the MITM's own
+  key the receiver flags it **TAMPERED**; once the sender's key is factored it is signed as the
+  sender and accepted **VERIFIED**.
 
 ---
 
@@ -398,8 +417,7 @@ after a ~75 MB first-run download, reusing the bundled torch) to get text; that 
 straight into the existing `forge_ai_voice` path (section 7), so it is spoken in the sender's
 cloned voice and sent. The GUI's **Record & forge** button chains record → transcribe →
 forge and also shows the transcription. The cloned voice sample is the `recovered_audio` from
-either an autokey crack (section 5) or an RSA break (section 6b), so it works in both modes.
-Whisper is imported lazily, so the rest of the MITM runs without it.
+the RSA break (section 6b). Whisper is imported lazily, so the rest of the MITM runs without it.
 
 ## 7d. Live re-voicing — FreeVC voice conversion + GPU
 
@@ -414,6 +432,30 @@ CPU-only install they run as before. On the project's NVIDIA T1200, FreeVC re-vo
 in **~0.2 s** (vs **~30 s** on CPU, ≈140×, ~1.5 GB VRAM), turning the re-voice from an offline
 step into a **near-real-time** one. A CUDA build of the MITM exe (built from a CUDA venv) bundles
 the GPU runtime; the Sender/Receiver exes stay lite and torch-free.
+
+---
+
+## 7e. The live-call forge, speak-as-sender, and model preload
+
+`start_forge_live` (`mitm_core.py`) turns listening (§2c) into an active attack. It factors the
+**sender's** key too (so it can sign as them), sets `call_block` so the ARP relay **drops the real
+sender's frames** (without an in-path ARP spoof the receiver would hear both, and the app warns),
+and starts `CallForger` — which mirrors the real sender: it rolls its own signed, RSA-wrapped rekeys
+(signed with the **factored sender key**, so the receiver verifies them and marks the call
+**VERIFIED**) and CTR-encrypts the audio fed to it. The `_revoice_loop` drains the decrypted real
+audio, and `_revoice_segment` re-voices it with FreeVC (§7d) back into the forged stream — the
+caller's **own words in their own voice**, a few seconds behind.
+
+`speak_as_sender` is the complement for when the sender is **silent**: it clones a **typed**
+sentence in the banked voice (§2c) via `voice_mimic.mimic` and streams it through the same
+`CallForger`, so the MITM can put arbitrary words in the sender's mouth mid-call. The GUI exposes it
+as the **Say as sender** box + **Speak in sender's voice** button, enabled only while forging.
+
+**Model preload.** Whisper and the Coqui models download (~1.8 GB for XTTS) and load lazily on first
+use, which would stall the first forge. `stt.warm_up` / `voice_mimic.warm_up` load them on demand,
+`preload_models.py` runs both from the command line before a demo (so the cache is warm and offline-
+ready), and the MITM GUI calls them on a **background thread at startup** (`_warm_models`, skipped
+with `CS401_NO_WARMUP=1`), so the models are resident by the time the attacker is ready.
 
 ---
 
@@ -477,22 +519,24 @@ pinning a *new* name, `241`):
 - **Key-substitution defense** — re-pinning the sender's name with a different key
   raises `KeyMismatchError` (`166-170`), so the MITM cannot quietly swap the pinned key.
 - **Unknown sender** — no pinned key → `STATUS_UNKNOWN`, cannot verify at all (`324-327`).
-- **Autokey mode** — there is **no signature**, so the receiver genuinely *cannot*
-  distinguish a real message from one the MITM cracked and re-sent. It marks every
-  autokey message **`STATUS_UNVERIFIED`** with an explicit "cannot prove it came from
-  the named sender" note (`295-298`).
+- **Sender-key factoring defeats it** — if the MITM also factors the **sender's** 256-bit
+  key (`factor_sender_key`), it signs the forgery with the sender's own rebuilt private key,
+  so `rsa_verify` against the pinned key **passes** and the receiver accepts it as
+  **VERIFIED**. That is the one way a forgery goes undetected — and it needs the *same*
+  undersized-key weakness, now applied to the sender.
 
-That contrast is the thesis of the demo: **full mode catches the forgery; the weak
-autokey mode cannot.**
+That is the thesis of the demo: breaking confidentiality does **not** break authenticity (the
+signature still catches the forgery) **until** the attacker factors the sender's key too — at
+which point the too-small key has cost both.
 
 ---
 
 ## Status outcomes (quick reference)
 
-| Status | When | Mode |
-|--------|------|------|
-| `VERIFIED` | signature valid, addressed to me, decrypts, not a replay | full |
-| `TAMPERED` | signature fails / wrong recipient / decrypt error | full |
-| `REPLAY` | valid but `msg_id` already seen | full / autokey |
-| `UNKNOWN SENDER` | no pinned key for the named sender | full |
-| `UNVERIFIED` | decrypts, but there is no signature to check | autokey |
+| Status | When |
+|--------|------|
+| `VERIFIED` | signature valid, addressed to me, decrypts, not a replay |
+| `TAMPERED` | signature fails, or decryption error |
+| `OTHER RECIPIENT` | signature valid but addressed to someone else |
+| `REPLAY` | valid but `msg_id` already seen |
+| `UNKNOWN SENDER` | no pinned key for the named sender |

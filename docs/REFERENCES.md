@@ -84,7 +84,8 @@ reference list is at the end; its numbering matches the citations in `security p
 
 8. **X. Liu et al. — "ASVspoof 2021: Towards Spoofed and Deepfake Speech Detection in the Wild."**
    *Supports:* that cloned / synthetic voices spoof automatic speaker-verification systems — why the
-   autokey mode (no signature) is forgeable, while full mode's signature still catches the forgery.
+   MITM's AI voice forgery is convincing, and why authenticity must rest on the signature (which the
+   receiver still catches) rather than on the voice sounding right.
    - Cite (IEEE): X. Liu et al., "ASVspoof 2021: Towards spoofed and deepfake speech detection in the
      wild," *IEEE/ACM Trans. Audio, Speech, Language Process.*, vol. 31, pp. 2507–2522, 2023,
      doi: 10.1109/TASLP.2023.3285283.

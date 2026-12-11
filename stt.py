@@ -59,6 +59,16 @@ def _load():
     return _model, _backend
 
 
+def warm_up(log=None) -> str:
+    """Load the Whisper model now (downloading it once if needed) so the first transcription in a demo
+    is instant instead of stalling on a model load. Returns the backend name ('faster' or 'openai')."""
+    log = log or (lambda *a, **k: None)
+    log(f"  Loading Whisper '{MODEL_NAME}' for speech-to-text (first run downloads it) ...", "step")
+    _m, backend = _load()
+    log(f"  Whisper ready ({backend} backend, model '{MODEL_NAME}').", "ok")
+    return backend or ""
+
+
 def _highpass(x: np.ndarray, rate: int, cutoff: float = 80.0) -> np.ndarray:
     """Strip DC offset and low-frequency rumble (mains hum, handling thumps, HVAC) that
     sit below speech. Numpy only - high-pass = signal minus its moving average - so it

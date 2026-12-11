@@ -25,7 +25,9 @@ the route). It can:
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -71,6 +73,22 @@ class MitmApp(TkApp):
         self._build(port)
         self.finish_window()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        if os.environ.get("CS401_NO_WARMUP", "").strip().lower() not in ("1", "true", "yes"):
+            threading.Thread(target=self._warm_models, daemon=True).start()   # preload AI voice models
+
+    def _warm_models(self):
+        """Load Whisper + Coqui in the background at startup so the first forge/re-voice is instant.
+        Already-cached models (e.g. after preload_models.py) load in seconds; the first ever run
+        downloads them. Set CS401_NO_WARMUP=1 to skip. Failures are non-fatal - the forge still works
+        lazily, or falls back to the pyttsx3 voice."""
+        try:
+            import voice_mimic
+            self.log("Preloading AI voice models in the background so the forge is ready ...", "step")
+            stt.warm_up(self.log)
+            voice_mimic.warm_up(self.log)
+            self.log("AI voice models preloaded - forge and live re-voice are ready.", "ok")
+        except Exception as exc:
+            self.log(f"Model preload skipped ({exc}); the forge will load them on first use.", "warn")
 
     def _on_close(self):
         if self.chan:          # stop sniffing/spoofing so the victims' ARP tables are restored

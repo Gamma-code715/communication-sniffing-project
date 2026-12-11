@@ -47,18 +47,19 @@ on a slow network would ruin the whole minute-long parcel. She also shouts each 
 "to the whole room" shouts — this way the message still reaches Bob, while the room copy
 keeps Eve able to listen.
 
-There are **two ways** Alice can lock the contents, and the whole project is really a
-comparison of the two:
+Alice locks the contents **one way — strongly** — and the whole project is about how Eve
+beats it anyway: not because the locks are weak, but because **one of the keys was made far
+too small**:
 
-| | **Strong mode** | **Weak mode (autokey)** |
-|---|---|---|
-| Locks used | 3 nested locks + a signature | 1 simple scramble |
-| Needs a setup handshake | yes | no (just a shared password) |
-| Can Eve forge it? | **no — she gets caught** | **yes — undetectable** |
+| The lock | Strong? |
+|---|---|
+| Two nested locks on the audio (DES, then AES) | yes — unbreakable by guessing |
+| The tiny lockbox that carries those two keys (RSA) | **no — deliberately small enough to pick** |
+| Alice's wax seal that proves it's really her (signature) | **also deliberately weak** |
 
 ---
 
-## Strong mode: how the message is locked (encryption)
+## How the message is locked (encryption)
 
 Imagine Alice's voice recording going into a series of nested boxes:
 
@@ -87,34 +88,6 @@ Bob does it all in reverse, but **checks the seal first**:
 
 ---
 
-## Weak mode: the "simple cipher" (autokey)
-
-Here Alice and Bob just agree on a **password** ahead of time and use it to scramble the
-recording. No handshake, no keys sent, **no wax seal**. It is fast and simple — and, as
-we'll see, easy to break. It exists precisely so the report has something to crack.
-
----
-
-## How Eve breaks the weak mode
-
-Here is the clever part. Every voice recording begins with the **exact same 44-byte
-"file header"** — a standard chunk that says "this is an audio file, this long, at this
-quality." It's like every letter in the kingdom starting with the identical printed
-letterhead.
-
-Eve already knows what that letterhead *should* say. She also sees the scrambled
-version of it. By comparing "what it should be" against "what it looks like scrambled,"
-she can work backwards and figure out the **password** — and the scrambling method is
-built so that once the start unravels, the **rest of the message unravels on its own**.
-
-She tries a few guesses for the password length, and the correct one is obvious because
-only it reproduces the whole known letterhead perfectly.
-
-**Result:** Eve now has the password *and* a clean recording of the real person's voice.
-That voice sample is the ammunition for the next attack.
-
----
-
 ## Why *listening* and *guessing* get Eve nowhere
 
 Two obvious attacks both fail:
@@ -129,7 +102,7 @@ Two obvious attacks both fail:
 She can confirm the locked box "looks like pure random noise" with statistics — there's
 no pattern to grab onto. So the DES and AES boxes themselves are solid.
 
-## How Eve *does* break the strong mode — picking the small padlock (factoring RSA)
+## How Eve *does* break it — picking the small padlock (factoring RSA)
 
 There is one deliberately weak link, and the whole report hinges on it: **Bob's padlock
 is far too small.** A real padlock like this is built from a gigantic number that is
@@ -168,18 +141,18 @@ built small enough that the shortcut finishes in the time it takes to get a coff
 
 **The lesson:** the strong ciphers (DES, AES) were never the problem — the problem is that
 their keys were locked inside a padlock that was too small to be safe. A strong lock on a
-weak key is still a weak system. (Autokey leaks for a different reason: its secret is
-tangled up with the letterhead Eve already knows.)
+weak key is still a weak system.
 
 ---
 
 ## How Eve forges a voice (the voice clone)
 
-Once Eve has cracked a weak-mode message, she has a sample of the real person's voice.
-She feeds that sample to an AI voice-cloning model, gives it **a brand-new sentence**, and
-the model speaks *that sentence in the victim's voice*. She then shouts it to the room as
-if it were from Alice. Because weak mode has no wax seal, Bob has no way to know it isn't
-really her.
+Once Eve has picked the padlock and read a message, she has a sample of the real person's
+voice. She feeds that sample to an AI voice-cloning model, gives it **a brand-new sentence**,
+and the model speaks *that sentence in the victim's voice*. She then shouts it to the room as
+if it were from Alice. On its own this still gets **caught** — she can't fake Alice's seal (see
+the last section) — *unless* she also picks **Alice's** padlock, which lets her forge the seal
+too.
 
 She can supply that sentence two ways. She can **type** it — or she can just **speak it in
 her own voice and let the computer write it down** (an automatic transcriber turns her
@@ -189,6 +162,36 @@ speaking end at the same place; speaking is just hands-free.
 
 (If the AI model isn't installed, she falls back to a plain computer voice nudged toward
 the victim's pitch — a weaker imitation, but the attack still runs.)
+
+---
+
+## A live call — Eve listens in, then talks in Alice's voice
+
+So far Alice sent finished recordings. She can also make a **live call** — speaking in real
+time, like a phone call. To keep it safe the two of them don't use one key for the whole
+call; they **change the lock every few seconds**, and each new lock is sent sealed with Bob's
+padlock and stamped with Alice's seal, exactly like before. Bob checks the stamp each time, so
+the live call has the same protection as a recording.
+
+Eve attacks it the same way she attacks everything else — by **picking Bob's too-small
+padlock**. Once she's done that, she can unseal each new lock as it goes by and **hear the
+whole call live**, as it happens. And here's the quiet part: *while she's just listening*, she
+is also **collecting Alice's voice** the whole time and saving it, so after even a few seconds
+she has a good, clean sample — enough to fake Alice later.
+
+Then she can take over the call. Because she also picked Alice's own padlock earlier, she can
+stamp **Alice's seal** on her fakes, so Bob's app shows the forged call as genuinely
+**verified**. She has two ways to speak as Alice:
+
+- **Re-voice Alice's words:** take what Alice is actually saying and replay it instantly in
+  Alice's voice — same words, just now coming from Eve.
+- **Say brand-new things:** type a sentence and have it spoken in Alice's saved voice — so Eve
+  can make Alice "say" things **even when the real Alice has stopped talking**. (Meanwhile Eve
+  blocks the real Alice, so Bob only hears the fake.)
+
+The lesson is the sharpest here: the tiny padlock didn't just leak one old recording — it let
+Eve **eavesdrop on a live conversation and then impersonate the speaker in real time, in her
+own voice**, with Bob's app calling it verified the whole time.
 
 ---
 
@@ -215,8 +218,8 @@ looks perfectly normal to both of them. Neither knows Eve is there. (This is cal
 spoofing*; to set it up, Eve first scans the network to learn Alice's and Bob's addresses.)
 
 The lesson is unchanged: **secrecy of the path buys nothing.** Whether Eve overhears a shout
-or quietly reroutes a private note through herself, the strong mode's seal still catches any
-change or forgery, and the weak mode still has no defense.
+or quietly reroutes a private note through herself, Alice's seal still catches any change or
+forgery — unless Eve has also picked Alice's own padlock and can forge the seal.
 
 ---
 
@@ -245,7 +248,7 @@ Bob reassembles noise and Eve reassembles the real thing.
 
 ## How Bob catches tampering and forgery
 
-This is the payoff — the whole point of the strong mode.
+This is the payoff — the whole point of the seal.
 
 - **Tampering (and you can hear it):** once Eve has broken the padlock (above) she has the
   real recording. She **bleeps out a few sections** of it — replaces short stretches with
@@ -266,19 +269,19 @@ This is the payoff — the whole point of the strong mode.
   padlock with a different one, the system refuses — that would be the classic
   "pretend to be Alice" attack, and it's blocked.
 
-- **Weak mode has no defense:** autokey messages carry **no seal at all**, so Bob can
-  never prove who really sent them. Every weak-mode message is marked **UNVERIFIED** —
-  "this played, but I can't prove it came from the person named." That is the warning the
-  whole project is designed to demonstrate.
+- **The one way the seal fails:** if Eve also picks **Alice's** padlock (factors Alice's
+  tiny key too), she can finally **forge Alice's seal** — and then Bob's app marks the fake as
+  genuinely **verified**. So the same too-small-key flaw that let Eve *read* the message
+  eventually lets her *impersonate* Alice as well; it just takes picking a second padlock.
+  That is the warning the whole project is designed to demonstrate.
 
 ---
 
 ## One-line summary
 
-> Shouting in a room is fine **if** the message is locked and sealed in a way only the
-> real two people can produce. Strong mode's seal catches every forgery and every edit —
-> even after Eve picks its deliberately tiny padlock and reads the message, she still
-> cannot *stamp Alice's seal*, so Bob always catches her. Weak mode skips the seal to save
-> effort — and the attacker walks right through it, jamming the real message, reading it
-> first, and even speaking in the victim's voice. **Reading a message and being able to
-> fake one are two different powers; only the seal stops the second.**
+> Shouting in a room is fine **if** the message is locked and sealed in a way only the real
+> two people can produce. The seal catches every forgery and every edit — even after Eve picks
+> the deliberately tiny padlock and reads the message, she still can't *stamp Alice's seal*, so
+> Bob catches her... **until** she picks Alice's padlock too, and can forge the seal as well.
+> **Reading a message and being able to fake one are two different powers — and here a key that
+> was simply made too small eventually hands Eve both.**

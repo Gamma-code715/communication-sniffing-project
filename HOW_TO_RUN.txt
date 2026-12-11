@@ -43,16 +43,17 @@ HOW TO RUN THE MITM
         the MITM: it intercepts every message and forwards it on, so the receiver
         still gets it and neither side notices. Press "Stop" to undo cleanly.
 
-  Once a message is intercepted (either way), the attacks are the same as before:
-     - Autokey: "Cryptanalyse" recovers the keyword and the sender's voice.
-     - Full:    "Factor RSA-256 & decrypt" breaks the 256-bit key and decrypts.
-     - Then: forge / tamper / jam, and "Record & forge" (below).
+  Once a message is intercepted (either way), the attacks are:
+     - "Factor RSA-256 & decrypt" breaks the receiver's 256-bit key and decrypts the voice
+       (so the MITM also gets a sample of the sender's voice).
+     - "Factor sender's RSA" rebuilds the SENDER's key, so forgeries are signed AS the sender
+       and the receiver accepts them VERIFIED (not merely plays them TAMPERED).
+     - Then: forge / tamper / jam, "Record & forge", and the live-call attacks (below).
 
 
 RECORD & FORGE  (speak a sentence -> it is said in the sender's voice)
 ---------------------------------------------------------------------
-  After recovering a message's voice (Cryptanalyse for autokey, or Factor RSA-256
-  for full), in Active mode:
+  After recovering a message's voice ("Factor RSA-256 & decrypt"), in Active mode:
      1. Select the intercepted message.
      2. Press "Record & forge" and speak your sentence; press it again to stop.
      3. Whisper transcribes your recording to text, that text is spoken in the
@@ -78,8 +79,16 @@ GPU ACCELERATION (this MITM build)
   of seconds. With no NVIDIA GPU it falls back to the CPU on its own; nothing to set.
   Force the CPU with the environment variable  CS401_DEVICE=cpu .
 
-  In a live call, "Forge live call" re-voices the SENDER's OWN words in their voice with
-  FreeVC voice conversion (no transcription step); on a GPU this is close to real time.
+  In a live call, "Factor receiver RSA & listen" decrypts the call live and quietly banks the
+  sender's voice (a voice_<sender>.wav is saved under .cs401_voice\_mitm). "Forge live call"
+  then re-voices the SENDER's OWN words in their voice with FreeVC voice conversion (no
+  transcription step); on a GPU this is close to real time. The "Say as sender" box +
+  "Speak in sender's voice" button make the sender say TYPED text in their banked voice, even
+  while the real sender is silent.
+
+  The MITM PRELOADS the voice models (Whisper + Coqui) in the background when it starts, so
+  give it a minute on first launch - and an internet connection the FIRST time - before you
+  forge. After that they are cached and load quickly, offline. Set CS401_NO_WARMUP=1 to skip.
 
 
 FIRST-TIME NOTES

@@ -13,17 +13,22 @@ The project teaches one lesson hands-on: **"using encryption" is not the same as
 Two things decide real security — **key size** and **authentication** — and the system proves it by
 running two contrasting modes on the same voice channel:
 
-| | **Full mode** (strong) | **Autokey mode** (weak) |
-|---|---|---|
-| Ciphers | DES + AES + RSA-256 key wrap | one autokey stream cipher |
-| Setup | one-time RSA key exchange | a shared typed keyword |
-| Signature | yes (authenticity) | none |
-| Can the MITM forge it? | **no — caught by the signature** | **yes — undetectable** |
+The system runs a **single, properly layered secure mode** — DES inside AES, their keys RSA-wrapped
+to the receiver, the whole thing signed — and shows how **undersized parameters** dismantle it while
+the algorithms themselves stay "correct":
 
-Two primitives are **deliberately weak** so they can be broken for the cryptanalysis deliverable:
-the **256-bit RSA** key and the **autokey** cipher. The strong path (DES inside AES inside
-RSA-wrapped keys, plus a signature) resists the same attacks — the difference is entirely in the
-parameters and the presence of a signature.
+| Layer | Primitive | Deliberately weak? |
+|---|---|---|
+| Confidentiality | DES-CBC + AES-CBC on the audio | no — strong |
+| Key transport | RSA-256 wrap of the DES+AES keys | **yes — 256-bit, factorable** |
+| Authenticity | RSA signature over a 64-bit truncated digest | **yes — academic substitute** |
+
+Two primitives are **deliberately undersized** so they can be broken for the cryptanalysis
+deliverable: the **256-bit RSA** key and the **signature**. Factoring the *receiver's* RSA breaks
+**confidentiality** (read the traffic, clone the voice); factoring the *sender's* RSA then breaks
+**authenticity** (sign a forgery the receiver accepts). DES and AES are never the weak point — the
+difference is entirely the **key size**. (An earlier version also had a weak "autokey" mode; it was
+removed, so full mode is now the only mode.)
 
 ---
 
@@ -65,7 +70,7 @@ broadcast and rate-limits client floods) needed **four** measures:
    keeps observing.
 2. **8 kHz downsampling** — audio is downsampled once at the Sender's single entry point, cutting a
    60 s message from ~5.3 MB (~3,780 datagrams) to ~0.96 MB (~690 datagrams). The 44-byte WAV
-   header is preserved, so the autokey attack still applies.
+   header is preserved (encrypted on the wire like the rest of the clip).
 3. **Per-burst pacing** — the Sender pauses once per 64-chunk burst instead of after every chunk
    (a sub-ms per-chunk sleep rounds up to the ~15 ms OS tick and blows past the 20 s window).
 4. **Retry on a full send buffer** — a 4 MB `SO_SNDBUF`, plus a short wait-and-retry on a transient
@@ -94,11 +99,13 @@ On receipt the Receiver **verifies first**: it recomputes the digest and checks 
 against the sender's **pinned** public key before unwrapping keys and decrypting. Any signature
 mismatch, wrong recipient, or decryption error is reported as **TAMPERED**, not trusted.
 
-### 2.4 Autokey mode (the weak path)
+### 2.4 One mode only (autokey removed)
 
-The Sender and Receiver agree on a **numeric keyword** beforehand and use it to scramble the WAV
-with an autokey stream cipher — no handshake, no keys sent, **no signature**. It exists purely so
-the report has something to crack.
+An earlier version also shipped a weak **autokey** stream cipher (a shared keyword, no signature)
+purely as something to crack. It was **removed**: its known-plaintext attack needs a per-message WAV
+header and so could not survive live streaming, and the 256-bit RSA already gives the report a
+clean, modern break. Full mode is now the **only** mode, and the single cryptanalysis target is the
+factorable RSA.
 
 ### 2.5 MITM interception
 
@@ -119,11 +126,7 @@ the report has something to crack.
 
 ![Cryptanalysis flow](diagrams/cryptanalysis.svg)
 
-- **Autokey — known-plaintext attack.** Every recording begins with a standard 44-byte WAV header,
-  fully predictable from the ciphertext length and a guessed sample rate. Subtracting the known
-  header from the ciphertext recovers the keyword; a wrong keyword length cannot reproduce the whole
-  header. The MITM ends up with the keyword **and a clean sample of the sender's voice**.
-- **Full — factoring RSA-256.** The symmetric layer itself is not the weak point (DES+AES ≈ 2^183
+- **Factoring RSA-256.** The symmetric layer itself is not the weak point (DES+AES ≈ 2^183
   keys → far past the age of the universe; the RSA blocks can't be unwrapped with the MITM's own
   key). The break is the **256-bit RSA**: the MITM fetches the receiver's public modulus over
   TCP 5001 and factors it with a **quadratic sieve** (`yafu`), in seconds on a laptop (Pollard-rho
@@ -132,12 +135,16 @@ the report has something to crack.
 
 ### 2.7 Forgery, tampering, jamming
 
-Once the keyword or RSA private key is recovered, the MITM has a voice sample and can re-encrypt
-messages the Receiver will accept. It can: (1) speak **typed text in the sender's cloned voice**
-(zero-shot cloning via `voice_mimic.py`, pitch-shift fallback); (2) **record** a sentence,
-**transcribe** it with offline Whisper (`stt.py`), and re-voice it as the sender; or (3) **re-send**
-recovered audio unchanged, or with sections replaced by an audible **bleep** to show detectable
-tampering. It can also **jam**: it cannot delete a broadcast packet, so it floods garbage chunks
+Once the receiver's RSA private key is recovered by factoring, the MITM has a voice sample and can
+re-encrypt messages the Receiver will accept. It can: (1) speak **typed text in the sender's cloned voice**
+(zero-shot cloning via `voice_mimic.py`, with a pyttsx3 + pitch-shift fallback); (2) **record** a
+sentence, **transcribe** it with offline Whisper (`stt.py`), and re-voice it as the sender; or (3)
+**re-send** recovered audio unchanged, or with sections replaced by an audible **bleep** to show
+detectable tampering. The clone engines (XTTS and FreeVC) and Whisper run on an **NVIDIA GPU
+automatically** when a CUDA PyTorch is present (`voice_mimic._pick_device`, `CS401_DEVICE` to
+override); on the T1200 this re-voices a 3 s clip in ~0.2 s vs ~30 s on CPU. `preload_models.py`
+warms all three before a demo (the MITM also warms them in the background at startup) so the first
+attack does not stall on a model download/load. It can also **jam**: it cannot delete a broadcast packet, so it floods garbage chunks
 reusing the victim's `msg_id` (the Receiver reassembles noise) while keeping the real chunks for
 itself. In the ARP-spoof case jamming is simpler — the MITM is in the path, so it just **drops** the
 voice relay while still capturing it.
@@ -150,16 +157,51 @@ The Receiver's trust is built entirely on the **signature** checked against a **
   does not match the sender's pinned key → **TAMPERED**, even when the audio decrypts and plays. The
   spoofed `src_ip` is cosmetic; only the signature gates trust. Re-pinning a sender's name under a
   different key is explicitly rejected (no quiet key substitution).
-- **Autokey mode cannot** — with no signature, a recovered-and-resent message is indistinguishable
-  from a genuine one, so the Receiver can only mark it **UNVERIFIED**.
+- **But the same flaw breaks authenticity too** — factoring the **sender's** 256-bit key (not just
+  the receiver's) rebuilds the sender's private key, so the MITM can **sign a forgery as the
+  sender**. The Receiver then verifies it against the pinned key and accepts it as **VERIFIED**. So
+  breaking confidentiality alone is caught; it is the *second* undersized key that defeats
+  authenticity — the sharpest form of the lesson.
+
+### 2.9 Live call — real-time voice, and its interception
+
+Beyond store-and-forward messages, full mode supports a **live call** (`live_call.py`): the
+Sender streams short audio frames (DES+AES in **CTR** mode, a per-frame HMAC, sequence + epoch
+numbers) over the same UDP 7000 channel, and every few seconds sends a **rekey** — a fresh DES+AES
+session key, RSA-wrapped to the Receiver and **signed** by the Sender, with a rolling epoch number
+(an SRTP-style design). The Receiver verifies each rekey against the pinned key, buys a jitter
+buffer a little latency, and plays the call; messages and the call share the one socket, demuxed by
+a frame magic.
+
+The MITM attacks the call exactly as it attacks a message, in two steps:
+
+- **Listen in** (`CallInterceptor`): it captures the rekeys and, once it **factors the receiver's
+  256-bit RSA**, unwraps each epoch's session keys and **decrypts the call live**. An eavesdropper
+  does not check the sender's signature, so reading needs only the receiver's key. While it listens
+  it also **banks the sender's voice**: every decrypted second is folded into a rolling voice
+  profile and a copy is saved to the MITM folder (`voice_<sender>.wav`), so the clone reference is
+  built just by listening and survives the sender going quiet or the app restarting.
+- **Forge the call** (`CallForger` + the re-voice driver): it factors the **sender's** key too,
+  jams the real sender (by dropping the relay in the ARP-spoof path), and streams a forged call
+  whose rekeys are **signed as the sender** — so the Receiver accepts it as **VERIFIED**. The audio
+  is the sender's **own decrypted words re-voiced** by **FreeVC** voice conversion (audio → audio,
+  no transcription; Whisper → XTTS is the fallback). A **Speak as sender** control additionally
+  clones typed text in the captured voice and injects it, so the MITM can put words in the sender's
+  mouth **even while the real sender is silent**.
+
+This is the sharpest form of the project's lesson: a weak key carrier does not merely expose one
+recording — it lets the attacker read a live conversation and then impersonate the speaker, in real
+time, in their own voice, with the receiver's own "verified" badge on the forgery.
 
 ---
 
 ## 3. Results
 
 - **Encryption ≠ authentication.** Full mode detects every forgery, tamper, and replay even after
-  the attacker fully breaks confidentiality; autokey mode detects none. This contrast is the
-  project's central demonstration.
+  the attacker factors the receiver's key and fully breaks confidentiality — the forgery is flagged
+  TAMPERED. Authenticity only falls when the attacker *also* factors the **sender's** key; then the
+  forgery is signed as the sender and accepted VERIFIED. That two-step contrast is the project's
+  central demonstration.
 - **Key size decides factorability.** A deliberately planted 256-bit RSA modulus factors in seconds
   with a quadratic sieve, while a real 2048-bit modulus remains infeasible — the weakness is the
   parameter, not RSA/DES/AES as algorithms.
@@ -168,12 +210,16 @@ The Receiver's trust is built entirely on the **signature** checked against a **
   capture thread minimal (≈900 µs → ≈270 µs per packet) or npcap drops chunks on a 60 s burst.
 - **Transparent interception** works on both broadcast-forwarding and broadcast-dropping networks,
   the latter via ARP spoofing with OS-ARP-table MAC resolution and L2-unicast poisoning.
+- **Live-call interception and real-time forgery.** Factoring the receiver's key decrypts a live
+  call as it plays; factoring the sender's key lets the MITM re-voice the caller's own words (FreeVC,
+  near real-time on a GPU) or speak typed text in the banked voice while the real caller is silent —
+  and the receiver still marks the forged call VERIFIED. The same weak-key lesson, now in real time.
 
 ---
 
 ## 4. Unit tests
 
-The project ships **~52 automated tests** across three suites (plus a timing benchmark). They run
+The project ships **95 automated tests** across five suites (plus a timing benchmark). They run
 with Python's built-in `unittest` — no third-party test runner needed:
 
 ```bash
@@ -186,9 +232,11 @@ python -m unittest test_integration -v
 
 | Suite | Tests | What it verifies (examples) |
 |---|---:|---|
-| **`test_crypto.py`** — crypto layers | ~21 | DES/AES round-trips and padding; RSA-256 key is 256-bit; two-block key wrap/unwrap; wrong key cannot unwrap; full seal→open pipeline; **tamper breaks the signature**; forged signer detected; ciphertext looks random; autokey round-trip and many keyword lengths; wrong keyword is not WAV; **cryptanalysis recovers the keyword + audio** and fails on non-WAV; 8 kHz downsample stays usable; bleep edits audio in place; Whisper STT resamples to 16 kHz and returns text; corrupt key file is regenerated; stale pinned keys dropped, good ones kept. |
+| **`test_crypto.py`** — crypto layers | 18 | DES/AES round-trips and padding; RSA-256 key is 256-bit; two-block key wrap/unwrap; wrong key cannot unwrap; full seal→open pipeline; **tamper breaks the signature**; forged signer detected; ciphertext looks random; 8 kHz downsample stays usable; bleep edits audio in place; Whisper STT resamples to 16 kHz and returns text; corrupt key file is regenerated; stale pinned keys dropped, good ones kept. |
 | **`test_factoring.py`** — RSA break | 5 | yafu output parsing pulls the two primes; accepts probable-prime (`PRP`) lines; no-factor output gives empty; a small semiprime factors via the Pollard-rho fallback; a large key without yafu raises cleanly. |
-| **`test_integration.py`** — end-to-end | 26 | full-mode delivery; MITM **sniffs and cracks autokey** but **cannot crack full**; autokey received is UNVERIFIED; AI-voice forgery accepted in autokey; replay detected; MITM **factors RSA-256 and decrypts**; full forge / tamper flagged TAMPERED yet playable; message for another recipient not falsely tampered; block-mode **jam** corrupts only foreign messages while capturing the real one; MITM ignores its own broadcast; wildcard bind sniffs broadcast; **long message paces per burst and reassembles**; slow sender not reaped mid-flight; `sendto` **retries on a full buffer** instead of dropping; ARP capture injects as an intercept; ARP sweep fails gracefully without npcap; ARP table parse; OS-ARP-table MAC lookup; **ARP relay jam drops voice but still captures**. |
+| **`test_wifi.py`** — WPA2 crack | 15 | PMK/PTK/MIC derivation against known vectors; the handshake generator; wordlist + **mutation rules** (`summer` → `Summer2024!`); the hashcat-style **mask / brute-force** mode (`?l?u?d?s?a`, keyspace counting); and `.hc22000` export/import. |
+| **`test_live.py`** — live call | 32 | rekey round-trip and bad-signature reject; per-frame CTR+MAC round-trip, tamper and wrong-context reject; datagram transport and the jitter buffer (ordering, loss tolerance, <50 ms latency); the `CallReceiver` verify/decrypt/rekey path; the MITM capturing rekeys and **factoring the receiver's key to decrypt the call live**; a **forged call accepted as the sender (VERIFIED)**; the FreeVC / STT re-voice driver; **banking the sender's voice just by listening** (and saving a copy); **speaking typed text in the captured voice**; and GPU/CPU device selection. |
+| **`test_integration.py`** — end-to-end | 25 | full-mode delivery (VERIFIED); MITM **cannot read full mode passively** then **factors RSA-256 and decrypts**; full forge / tamper flagged TAMPERED yet playable; **AI-voice forgery accepted as the sender once the sender's key is factored** (VERIFIED); replay detected; message for another recipient not falsely tampered; block-mode **jam** corrupts only foreign messages while capturing the real one; MITM ignores its own broadcast; wildcard bind sniffs broadcast; **long message paces per burst and reassembles**; slow sender not reaped mid-flight; `sendto` **retries on a full buffer** instead of dropping; ARP capture injects as an intercept; ARP sweep fails gracefully without npcap; ARP table parse; OS-ARP-table MAC lookup; **ARP relay jam drops voice but still captures**. |
 | `test_factoring_timing.py` | — | A timing benchmark (measures real yafu factoring time); not a pass/fail unit test. |
 
 All suites pass on the reference build. The tests are deliberately **behavioural** — each asserts a
@@ -208,10 +256,17 @@ python receiver.py --name Bob
 python mitm.py            # run as Administrator
 ```
 
-Full mode: on the Sender, type the Receiver's IP and press **Exchange keys** once, then record and
-**Encrypt & Broadcast**. Autokey mode: set the **same number** on both sides. On the MITM, press
-**Start sniffing** (or **Start ARP-spoof** on a broadcast-dropping hotspot), then **Cryptanalyse**
-(autokey) or **Factor RSA-256** (full) to decrypt, and **Forge / Tamper / Replay** to attack.
+On the Sender, type the Receiver's IP and press **Exchange keys** once, then record and
+**Encrypt & Broadcast**. On the MITM, press **Start sniffing** (or **Start ARP-spoof** on a
+broadcast-dropping hotspot), then **Factor RSA-256 & decrypt** to read a message (and **Factor
+sender's RSA** to forge as them), and **Forge / Tamper / Replay** to attack.
 
-> Academic use only. The weak modes (256-bit RSA and the autokey cipher) exist to be attacked for
-> the cryptanalysis component; they are not recommended practice.
+**Live call:** the Sender can start a real-time call instead of a message; on the MITM, **Factor
+receiver RSA & listen** decrypts it live, and (in Active mode, ARP-spoof running) **Forge live
+call** / **Speak in sender's voice** impersonate the caller. Before a demo, run
+`python preload_models.py` once (while online) to download and cache Whisper + Coqui, so the first
+forge is instant; open the firewall with `ALLOW_FIREWALL.bat` (admin) on each laptop. With an
+NVIDIA GPU the voice models run on CUDA automatically.
+
+> Academic use only. The weak primitives (the 256-bit RSA key and the academic signature) exist to
+> be attacked for the cryptanalysis component; they are not recommended practice.

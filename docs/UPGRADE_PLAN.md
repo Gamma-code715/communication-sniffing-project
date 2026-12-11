@@ -2,8 +2,8 @@
 
 This document scopes the changes requested by the supervisor and in follow-up discussion, mapped to
 the current codebase. For each item it gives the goal, the files affected, a feasibility note, an
-implementation sketch, and a test plan. **No code has been changed yet** — this is a plan to agree
-on before implementation.
+implementation sketch, and a test plan. **Status: this plan has now been fully implemented** — the
+status table in §2 marks every item DONE; the sections below are kept as the original design record.
 
 ---
 

@@ -157,6 +157,29 @@ def _load_freevc(log):
     return _freevc
 
 
+def warm_up(log=None) -> list[str]:
+    """Load the Coqui voice models now (downloading them once if needed) so the first forge in a demo
+    doesn't stall on a model load. Warms XTTS v2 (text -> cloned voice) and FreeVC (live re-voice);
+    skips whatever is not installed or is forced off (CS401_VOICE=pyttsx3). Returns the engines loaded."""
+    log = log or (lambda *a, **k: None)
+    loaded: list[str] = []
+    if xtts_available():
+        try:
+            _load_xtts(log)
+            loaded.append("XTTS v2")
+        except Exception as exc:
+            log(f"  XTTS preload failed ({exc}); the forge will fall back to pyttsx3.", "warn")
+    if freevc_available():
+        try:
+            _load_freevc(log)
+            loaded.append("FreeVC")
+        except Exception as exc:
+            log(f"  FreeVC preload failed ({exc}); live re-voice will fall back to transcribe + clone.", "warn")
+    if not loaded:
+        log("  Coqui not installed or forced off (CS401_VOICE=pyttsx3); using the pyttsx3 voice.", "info")
+    return loaded
+
+
 def convert(source_wav: bytes, reference_wav: bytes, log=None) -> bytes:
     """Re-voice `source_wav` in the voice of `reference_wav` (audio -> audio, no transcription) with
     FreeVC. Returns the converted WAV bytes; sets LAST_ENGINE. Runs on CPU."""
